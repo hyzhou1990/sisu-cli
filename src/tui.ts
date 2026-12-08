@@ -1,6 +1,6 @@
 import readline from 'readline'
 import { webLoginCommand, type WebLoginStart } from './commands'
-import { defaultHttp, HttpClient } from './http'
+import { authHeaders, defaultHttp, HttpClient } from './http'
 import { DEFAULT_API_BASE, getSisuHome, readAuth, sisuEngineHome, type AuthRecord } from './store'
 import {
   assertRuntimeAvailable,
@@ -45,6 +45,33 @@ export function accessTokenExpired(token: string, nowMs = Date.now()): boolean {
 export function pagerExitNeedsBrowserLogin(auth: AuthRecord | null, nowMs = Date.now()): boolean {
   if (!auth?.token) return true
   return accessTokenExpired(auth.token, nowMs)
+}
+
+export function sessionExpiredNotice(email: string): string {
+  const who = email ? ` for ${email}` : ''
+  return `sisu: saved login${who} has expired — opening the browser to sign in again (登录已过期，正在重新登录)\n`
+}
+
+/**
+ * A saved session the server will refuse. The pager's welcome screen still
+ * shows the saved email and a message box, and swallows typed text, so users
+ * read it as signed in with nothing happening. Network failures do not count:
+ * an unreachable /me must not force a login.
+ */
+export async function savedSessionRejected(
+  http: HttpClient,
+  account: AuthRecord,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (accessTokenExpired(account.token, nowMs)) return true
+  try {
+    const me = await http(`${account.api_base || DEFAULT_API_BASE}/api/auth/me`, {
+      headers: authHeaders(account.token),
+    })
+    return me.status === 401
+  } catch {
+    return false
+  }
 }
 
 /** Native pager missing is a failed launch, not a second product. */
@@ -174,7 +201,9 @@ export async function runTui(
     }, http)
   }
 
-  // The pager draws the login screen first. Browser login runs only after it exits 10.
+  // With no saved session the pager draws the login screen first and browser
+  // login runs only after it exits 10. A saved session the server refuses is
+  // re-signed here instead (see savedSessionRejected).
   const account = auth()
   const apiBase = account?.api_base || process.env.SISU_API_BASE || DEFAULT_API_BASE
 
@@ -201,6 +230,18 @@ export async function runTui(
   if (!nativePagerOk) {
     io.write(NATIVE_PAGER_FALLBACK_NOTICE)
     return 1
+  }
+
+  if (account && (await savedSessionRejected(http, account))) {
+    io.write(sessionExpiredNotice(account.email))
+    try {
+      const email = await startWebLogin((line) => io.write(`${line}\n`))
+      io.write(`logged in as ${email}\n`)
+    } catch (error) {
+      io.write(`${error instanceof Error ? error.message : String(error)}\n`)
+      io.write('login failed — run `sisu login`\n')
+      return 1
+    }
   }
 
   const pagerArgs = deps.pagerArgs ?? []
