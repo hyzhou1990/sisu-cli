@@ -34,6 +34,21 @@ mod tests {
 
     #[test]
     #[serial]
+    fn aux_model_off_sisu_catalog_falls_back_to_session_model() {
+        let _ap = EnvGuard::set("SISU_ACCESS_POINT", "1");
+        let resolved = crate::agent::config::resolve_aux_model_sampling_config(
+            "grok-4.6",
+            &indexmap::IndexMap::new(),
+            &crate::agent::config::EndpointsConfig::default(),
+            Some("jwt"),
+            false,
+            None,
+            None,
+        );
+        assert!(resolved.is_none());
+    }
+    #[test]
+    #[serial]
     fn sisu_token_alone_is_not_an_xai_api_key() {
         let _ap = EnvGuard::set("SISU_ACCESS_POINT", "1");
         let _tok = EnvGuard::set("SISU_TOKEN", "jwt");

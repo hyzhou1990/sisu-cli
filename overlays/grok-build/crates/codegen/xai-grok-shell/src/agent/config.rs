@@ -4535,6 +4535,11 @@ pub(crate) fn resolve_aux_model_sampling_config(
             return None;
         }
     }
+    // The SiSu runtime serves only its own catalog over chat completions; its `/responses`
+    // route is web-search only, so an off-catalog aux slug must use the session model.
+    if crate::sisu_access_point::active() {
+        return None;
+    }
     let xai_bearer = session_key
         .map(|s| s.to_owned())
         .or_else(|| crate::agent::auth_method::read_xai_api_key_env().ok())
