@@ -1,18 +1,42 @@
-//! Single source of truth for the grok home directory: `$GROK_HOME` or
-//! `<home>/.grok`. Shared by `xai-grok-config` and `xai-fast-worktree`.
+//! Home-directory resolution generally: USERPROFILE-first `home_dir`, plus
+//! grok-home (`$GROK_HOME` or `<home>/.grok`). Shared by `xai-grok-config`
+//! and `xai-fast-worktree`.
 //!
 //! Which function to call:
 //! - [`grok_home`]: the usual choice, a cached, created path to build on.
 //! - [`user_grok_home`]: `None` instead of a cwd fallback when no home resolves.
 //! - [`default_grok_home`]: the `<home>/.grok` default, ignoring `$GROK_HOME`, so callers can detect an override.
 //! - [`resolve_grok_home`]: a fresh, uncached resolve.
+//! - [`resolve_grok_home_with_source`]: [`resolve_grok_home`] plus where the path came from.
+//! - [`home_dir`]: the home directory itself, for sibling dot dirs (`~/.claude`, `~/.agents`, ...).
 //!
 //! TODO: collapse these getters by threading the path through config as an
 //! explicit value.
 
+#![deny(clippy::indexing_slicing)]
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Where a resolved grok home came from, so "why did grok pick this
+/// directory?" is answerable in diagnostics without re-reading the
+/// environment at the asking site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrokHomeSource {
+    /// A non-empty `$GROK_HOME` override.
+    EnvOverride,
+    /// `<home>/.grok` derived from the home directory.
+    HomeDefault,
+}
+
+/// The user's home directory via [`std::env::home_dir`]: `HOME` on Unix, `USERPROFILE` on Windows.
+/// Not `dirs::home_dir()`: on Windows `dirs` ignores a redirected `USERPROFILE`.
+/// Every home-anchored path must come from this one function.
+#[allow(deprecated, clippy::disallowed_methods)] // the one sanctioned std::env::home_dir call
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir()
+}
 
 /// `<home>/.grok`, canonicalized via `dunce` (not `std::fs::canonicalize`,
 /// which yields Windows `\\?\` verbatim paths).
@@ -22,18 +46,16 @@ fn grok_home_in(home: &Path) -> PathBuf {
         .join(".grok")
 }
 
-/// `$GROK_HOME` verbatim when non-empty, else `<home>/.grok`. The env value is
-/// used as-is (not canonicalized) so it stays stable and comparable: callers do
-/// literal prefix checks against it, and downstream symlink guards must still see
-/// its original components.
+/// `$GROK_HOME` verbatim when non-empty, else `<home>/.grok`.
+/// Used as-is (not canonicalized) so literal prefix checks and symlink guards still see original components.
 fn resolve_grok_home_from(
     grok_home_env: Option<&OsStr>,
     os_home: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, GrokHomeSource)> {
     if let Some(env) = grok_home_env.filter(|env| !env.is_empty()) {
-        return Some(PathBuf::from(env));
+        return Some((PathBuf::from(env), GrokHomeSource::EnvOverride));
     }
-    os_home.map(grok_home_in)
+    os_home.map(|home| (grok_home_in(home), GrokHomeSource::HomeDefault))
 }
 
 /// Prefer a non-empty `GROK_HOME` over `SISU_HOME` so the engine home wins
@@ -42,7 +64,7 @@ fn resolve_grok_home_from_envs(
     grok_home_env: Option<&OsStr>,
     sisu_home_env: Option<&OsStr>,
     os_home: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, GrokHomeSource)> {
     let grok = grok_home_env.filter(|value| !value.is_empty());
     if grok.is_some() {
         return resolve_grok_home_from(grok, os_home);
@@ -53,16 +75,21 @@ fn resolve_grok_home_from_envs(
 
 /// Resolve the grok home from the environment (fresh, no cache); `None` if neither resolves.
 pub fn resolve_grok_home() -> Option<PathBuf> {
+    resolve_grok_home_with_source().map(|(home, _)| home)
+}
+
+/// [`resolve_grok_home`] plus the [`GrokHomeSource`] the path came from.
+pub fn resolve_grok_home_with_source() -> Option<(PathBuf, GrokHomeSource)> {
     resolve_grok_home_from_envs(
         std::env::var_os("GROK_HOME").as_deref(),
         std::env::var_os("SISU_HOME").as_deref(),
-        dirs::home_dir().as_deref(),
+        home_dir().as_deref(),
     )
 }
 
 /// The default `<home>/.grok`, used when `$GROK_HOME` is unset.
 pub fn default_grok_home() -> PathBuf {
-    grok_home_in(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+    grok_home_in(&home_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
 
 /// The grok home, created if missing and cached for the process; falls back to
@@ -95,7 +122,10 @@ mod tests {
     fn env_wins_over_os_home() {
         let resolved =
             resolve_grok_home_from(Some(OsStr::new("/custom/home")), Some(Path::new("/home/u")));
-        assert_eq!(resolved, Some(PathBuf::from("/custom/home")));
+        assert_eq!(
+            resolved,
+            Some((PathBuf::from("/custom/home"), GrokHomeSource::EnvOverride))
+        );
     }
 
     #[test]
@@ -104,7 +134,10 @@ mod tests {
         // `/var` -> `/private/var`): the env value must come back unchanged.
         let tmp = tempfile::tempdir().unwrap();
         let resolved = resolve_grok_home_from(Some(tmp.path().as_os_str()), None);
-        assert_eq!(resolved, Some(tmp.path().to_path_buf()));
+        assert_eq!(
+            resolved,
+            Some((tmp.path().to_path_buf(), GrokHomeSource::EnvOverride))
+        );
     }
 
     #[test]
@@ -113,7 +146,10 @@ mod tests {
         let resolved = resolve_grok_home_from(Some(&OsString::new()), Some(tmp.path()));
         assert_eq!(
             resolved,
-            Some(dunce::canonicalize(tmp.path()).unwrap().join(".grok"))
+            Some((
+                dunce::canonicalize(tmp.path()).unwrap().join(".grok"),
+                GrokHomeSource::HomeDefault
+            ))
         );
     }
 
@@ -143,6 +179,9 @@ mod tests {
         // After the patch, GROK_HOME must win.
         let resolved =
             resolve_grok_home_from_envs(Some(grok), Some(sisu), Some(Path::new("/home/u")));
-        assert_eq!(resolved, Some(PathBuf::from("/tmp/engine")));
+        assert_eq!(
+            resolved,
+            Some((PathBuf::from("/tmp/engine"), GrokHomeSource::EnvOverride))
+        );
     }
 }

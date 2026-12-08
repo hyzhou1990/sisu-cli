@@ -57,7 +57,7 @@ it('overlay system prompt is SiSu, not Grok released by xAI', () => {
   expect(promptTpl).not.toMatch(/Grok Build TUI/)
   expect(promptTpl.startsWith('You are ${{ system_prompt_label }}')).toBe(true)
   const flowRs = fs.readFileSync(
-    path.join(__dirname, '..', '..', 'overlays', 'grok-build', 'crates', 'codegen', 'xai-grok-shell', 'src', 'auth', 'flow.rs'),
+    path.join(__dirname, '..', '..', 'overlays', 'grok-build', 'crates', 'codegen', 'xai-grok-login', 'src', 'flow.rs'),
     'utf8',
   )
   expect(flowRs).toContain('sisu_access_point::active()')
