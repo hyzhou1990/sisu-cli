@@ -113,6 +113,11 @@ export CARGO_PROFILE_RELEASE_STRIP=true
 export CARGO_PROFILE_RELEASE_LTO=thin
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 export CARGO_PROFILE_RELEASE_INCREMENTAL=false
+# cc 1.2.x passes find-msvc-tools' FILE_ATTRIBUTE_TEMPORARY to a u32 API; 0.1.13
+# made it i32 and breaks the Windows build (rust-lang/cc-rs#1941). 0.1.14+ fixes it.
+if grep -A1 '^name = "find-msvc-tools"' Cargo.lock | grep -q 'version = "0.1.13"'; then
+  cargo update -p find-msvc-tools --precise 0.1.15
+fi
 if [ -n "${CARGO_TARGET:-}" ]; then
   cargo build -p xai-grok-pager-bin --release --target "$CARGO_TARGET"
   BIN_SRC="target/${CARGO_TARGET}/release/xai-grok-pager${BIN_EXT}"
