@@ -1,6 +1,6 @@
 {
   "name": "@stevezhou/sisu",
-  "version": "0.3.43",
+  "version": "0.3.44",
   "description": "SiSu CLI — 思溯 / SiSu · 思有所溯",
   "license": "UNLICENSED",
   "homepage": "https://www.sisu.chat",
@@ -33,11 +33,11 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@stevezhou/sisu-pager-darwin-arm64": "0.3.43",
-    "@stevezhou/sisu-pager-darwin-x64": "0.3.43",
-    "@stevezhou/sisu-pager-linux-arm64": "0.3.43",
-    "@stevezhou/sisu-pager-linux-x64": "0.3.43",
-    "@stevezhou/sisu-pager-win32-x64": "0.3.43"
+    "@stevezhou/sisu-pager-darwin-arm64": "0.3.44",
+    "@stevezhou/sisu-pager-darwin-x64": "0.3.44",
+    "@stevezhou/sisu-pager-linux-arm64": "0.3.44",
+    "@stevezhou/sisu-pager-linux-x64": "0.3.44",
+    "@stevezhou/sisu-pager-win32-x64": "0.3.44"
   },
   "scripts": {
     "build": "tsc",
