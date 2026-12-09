@@ -29,35 +29,55 @@ const FULL_LOGO_MIN_HEIGHT: u16 = 26;
 /// Seconds for one full half-twist lap (matches the Node splash cadence).
 const LAP_SECS: f32 = 1.8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LogoTier {
-    Small,
+/// Which logo art the stacked column shows.
+/// The terminal height picks the tier; the stacked layout steps it down only while the column would not fit beside the draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogoTier {
     Full,
+    Compact,
+    Hidden,
 }
 
-fn pick_logo(window_height: u16) -> Option<LogoTier> {
-    pick_logo_for(window_height, logo_hidden())
-}
+impl LogoTier {
+    pub fn for_height(window_height: u16) -> Self {
+        Self::for_height_and_hidden(window_height, logo_hidden())
+    }
 
-fn pick_logo_for(window_height: u16, hidden: bool) -> Option<LogoTier> {
-    if hidden || window_height < SMALL_LOGO_MIN_HEIGHT {
-        None
-    } else if window_height < FULL_LOGO_MIN_HEIGHT {
-        Some(LogoTier::Small)
-    } else {
-        Some(LogoTier::Full)
+    /// Takes the legacy-console flag as a parameter so tests can drive it directly.
+    fn for_height_and_hidden(window_height: u16, hidden: bool) -> Self {
+        if hidden || window_height < SMALL_LOGO_MIN_HEIGHT {
+            Self::Hidden
+        } else if window_height < FULL_LOGO_MIN_HEIGHT {
+            Self::Compact
+        } else {
+            Self::Full
+        }
+    }
+
+    fn size(self) -> Option<(u16, u16)> {
+        match self {
+            Self::Full => Some((FULL_COLS, FULL_ROWS)),
+            Self::Compact => Some((SMALL_COLS, SMALL_ROWS)),
+            Self::Hidden => None,
+        }
+    }
+
+    pub fn rows(self) -> u16 {
+        self.size().map_or(0, |(_, rows)| rows)
+    }
+
+    /// The next smaller tier; `None` once hidden.
+    pub fn step_down(self) -> Option<Self> {
+        match self {
+            Self::Full => Some(Self::Compact),
+            Self::Compact => Some(Self::Hidden),
+            Self::Hidden => None,
+        }
     }
 }
 
 fn logo_hidden() -> bool {
     crate::glyphs::is_legacy_windows_console()
-}
-
-fn tier_size(tier: LogoTier) -> (u16, u16) {
-    match tier {
-        LogoTier::Small => (SMALL_COLS, SMALL_ROWS),
-        LogoTier::Full => (FULL_COLS, FULL_ROWS),
-    }
 }
 
 /// Animation phase in seconds since the first render. Wall-clock based so the
@@ -121,16 +141,22 @@ fn render_into(area: Rect, buf: &mut Buffer, _theme: &Theme, cols: u16, rows: u1
 }
 
 pub fn logo_line_count(window_height: u16) -> u16 {
-    pick_logo(window_height).map_or(0, |tier| tier_size(tier).1)
+    LogoTier::for_height(window_height).rows()
 }
 
 pub fn logo_visual_width(window_height: u16) -> u16 {
-    pick_logo(window_height).map_or(24, |tier| tier_size(tier).0)
+    LogoTier::for_height(window_height)
+        .size()
+        .map_or(24, |(cols, _)| cols)
 }
 
 pub fn render_logo(area: Rect, buf: &mut Buffer, theme: &Theme, window_height: u16) {
-    if let Some(tier) = pick_logo(window_height) {
-        let (cols, rows) = tier_size(tier);
+    render_logo_tier(area, buf, theme, LogoTier::for_height(window_height));
+}
+
+/// Paint the art for an already-chosen tier (the stacked layout may step it down).
+pub fn render_logo_tier(area: Rect, buf: &mut Buffer, theme: &Theme, tier: LogoTier) {
+    if let Some((cols, rows)) = tier.size() {
         render_into(area, buf, theme, cols, rows);
     }
 }
@@ -181,25 +207,20 @@ mod tests {
 
     #[test]
     fn logo_sizes_by_height() {
-        assert!(pick_logo_for(SMALL_LOGO_MIN_HEIGHT - 1, false).is_none());
-        assert_eq!(
-            pick_logo_for(SMALL_LOGO_MIN_HEIGHT, false),
-            Some(LogoTier::Small)
-        );
-        assert_eq!(
-            pick_logo_for(FULL_LOGO_MIN_HEIGHT - 1, false),
-            Some(LogoTier::Small)
-        );
-        assert_eq!(
-            pick_logo_for(FULL_LOGO_MIN_HEIGHT, false),
-            Some(LogoTier::Full)
-        );
+        let tier = |h| LogoTier::for_height_and_hidden(h, false);
+        assert_eq!(tier(SMALL_LOGO_MIN_HEIGHT - 1), LogoTier::Hidden);
+        assert_eq!(tier(SMALL_LOGO_MIN_HEIGHT), LogoTier::Compact);
+        assert_eq!(tier(FULL_LOGO_MIN_HEIGHT - 1), LogoTier::Compact);
+        assert_eq!(tier(FULL_LOGO_MIN_HEIGHT), LogoTier::Full);
+        assert_eq!(LogoTier::Full.rows(), FULL_ROWS);
+        assert_eq!(LogoTier::Compact.rows(), SMALL_ROWS);
+        assert_eq!(LogoTier::Hidden.rows(), 0);
     }
 
     #[test]
     fn logo_hidden_on_legacy_console_at_every_height() {
         for h in [0, SMALL_LOGO_MIN_HEIGHT, FULL_LOGO_MIN_HEIGHT, u16::MAX] {
-            assert!(pick_logo_for(h, true).is_none(), "height {h}");
+            assert_eq!(LogoTier::for_height_and_hidden(h, true), LogoTier::Hidden, "height {h}");
         }
     }
 

@@ -1,5 +1,5 @@
 # Public grok-build snapshot this access-point overlay is applied onto.
 # vendor/grok-build/ stays gitignored; CI fetches this pin then copies overlays/grok-build/.
 repo=https://github.com/xai-org/grok-build.git
-commit=77cd7eb675ba911c225c3aaeeece3a20cbccc426
-version=1.0.10
+commit=2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8
+version=1.0.45
