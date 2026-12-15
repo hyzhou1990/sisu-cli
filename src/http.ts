@@ -56,6 +56,9 @@ export function errorDetail(body: any, fallback: string): string {
     }
   }
   if (typeof body?.error === 'string') return body.error
+  if (body?.error && typeof body.error === 'object' && typeof body.error.message === 'string' && body.error.message.trim()) {
+    return body.error.message
+  }
   if (typeof body?.message === 'string') return body.message
   return fallback
 }

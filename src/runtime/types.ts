@@ -1,4 +1,12 @@
-export type ToolName = 'read_file' | 'search_replace' | 'grep' | 'bash'
+export type ToolName = 'read_file' | 'search_replace' | 'grep' | 'bash' | 'web_search'
+
+export interface WebSearchInput {
+  query: string
+  allowed_domains?: string[]
+  excluded_domains?: string[]
+}
+
+export type WebSearchHandler = (input: WebSearchInput) => Promise<string>
 
 export interface ToolCall {
   id: string
