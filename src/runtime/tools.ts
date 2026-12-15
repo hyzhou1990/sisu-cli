@@ -1,15 +1,46 @@
 import { spawnSync } from 'child_process'
 import fs from 'fs'
 import path from 'path'
-import type { ToolCall, ToolDefinition, ToolName, ToolResult } from './types'
+import type { ToolCall, ToolDefinition, ToolName, ToolResult, WebSearchHandler } from './types'
 
 const MAX_READ_BYTES = 256 * 1024
 const MAX_RESULT = 40_000
 
 export const LOCAL_TOOL_NAMES: ToolName[] = ['read_file', 'search_replace', 'grep', 'bash']
 
-export function localToolDefinitions(): ToolDefinition[] {
-  return [
+const WEB_SEARCH_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'web_search',
+    description:
+      'Search the live internet (including academic databases such as PubMed, Nature, Science, Cell, arXiv, and web pages) via SiSu cloud search and return synthesized findings with source URLs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search query or research question.',
+        },
+        allowed_domains: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 5,
+          description: 'Optional allowlist of up to 5 domains (e.g. ["pubmed.ncbi.nlm.nih.gov", "nature.com"]). Cannot be combined with excluded_domains.',
+        },
+        excluded_domains: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 5,
+          description: 'Optional blocklist of up to 5 domains. Cannot be combined with allowed_domains.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+}
+
+export function localToolDefinitions(options: { webSearch?: boolean } = {}): ToolDefinition[] {
+  const tools: ToolDefinition[] = [
     {
       type: 'function',
       function: {
@@ -75,6 +106,8 @@ export function localToolDefinitions(): ToolDefinition[] {
       },
     },
   ]
+  if (options.webSearch) tools.push(WEB_SEARCH_TOOL)
+  return tools
 }
 
 export function resolveWorkspaceRoot(cwd?: string): string {
@@ -213,6 +246,81 @@ function bashTool(root: string, input: Record<string, unknown>): string {
     return clip(out || `exit ${result.status}`)
   }
   return clip(out || '(ok)')
+}
+
+function trimmedStr(input: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
+}
+
+function stringList(value: unknown): string[] | undefined {
+  if (Array.isArray(value)) {
+    const items = value
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean)
+    return items.length ? items : undefined
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const trimmed = value.trim()
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (Array.isArray(parsed)) return stringList(parsed)
+      } catch {
+        // fall through to comma split
+      }
+    }
+    const items = trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    return items.length ? items : undefined
+  }
+  return undefined
+}
+
+const UNTRUSTED_SEARCH_PREFIX = '<untrusted_web_search_result>\n'
+const UNTRUSTED_SEARCH_SUFFIX = '\n</untrusted_web_search_result>'
+
+function wrapUntrustedSearchResult(content: string): string {
+  const maxBody = MAX_RESULT - UNTRUSTED_SEARCH_PREFIX.length - UNTRUSTED_SEARCH_SUFFIX.length
+  const bounded = content.length <= maxBody ? content : `${content.slice(0, maxBody)}\n…truncated`
+  return `${UNTRUSTED_SEARCH_PREFIX}${bounded}${UNTRUSTED_SEARCH_SUFFIX}`
+}
+
+export async function dispatchTool(
+  root: string,
+  call: ToolCall,
+  options: { webSearch?: WebSearchHandler } = {},
+): Promise<ToolResult> {
+  if (call.name === 'web_search') {
+    try {
+      if (!options.webSearch) {
+        throw new Error('web_search is not available in this session')
+      }
+      const args = call.arguments && typeof call.arguments === 'object' ? call.arguments : {}
+      const query = trimmedStr(args, 'query', 'q', 'search_query')
+      if (!query) throw new Error('web_search requires query')
+      const content = await options.webSearch({
+        query,
+        allowed_domains: stringList(args.allowed_domains),
+        excluded_domains: stringList(args.excluded_domains ?? args.blocked_domains),
+      })
+      return { id: call.id, name: call.name, content: wrapUntrustedSearchResult(content), ok: true }
+    } catch (error) {
+      return {
+        id: call.id,
+        name: call.name,
+        content: clip(error instanceof Error ? error.message : String(error)),
+        ok: false,
+      }
+    }
+  }
+  return dispatchLocalTool(root, call)
 }
 
 export function dispatchLocalTool(root: string, call: ToolCall): ToolResult {

@@ -436,12 +436,16 @@ describe('sisu commands', () => {
     const body = JSON.parse(String(completeCall?.[1]?.body || '{}'))
     expect(body.model).toBe('sisu-lite')
     expect(body.model).not.toBe('sisu-default')
-    expect(body.messages).toEqual([{ role: 'user', content: 'summarize this repo' }])
+    expect(body.messages).toEqual([
+      { role: 'system', content: expect.stringContaining('web_search') },
+      { role: 'user', content: 'summarize this repo' },
+    ])
     expect(body.tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual([
       'read_file',
       'search_replace',
       'grep',
       'bash',
+      'web_search',
     ])
     expect(body.client).toBe('cli')
     expect(body.client_version).toBe(require('../package.json').version)
