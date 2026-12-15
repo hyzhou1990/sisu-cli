@@ -340,6 +340,7 @@ export function sisuGrokBuildEnv(): NodeJS.ProcessEnv {
   }
   purgeXaiEngineAuth(engine)
   setEnv(env, 'PATH', prependToolPath(readEnv(env, 'PATH'), getSisuHome()))
+  setEnv(env, 'SISU_CLI_HOME', getSisuHome())
   setEnv(env, 'SISU_ACCESS_POINT', '1')
   // Opt into the harness's NonBlocking background updater (xai-grok-update,
   // sisu manifest redirect) once the installed pager is new enough to speak it.

@@ -17,6 +17,7 @@ import {
 import { defaultHttp, HttpClient } from './http'
 import { SISU_CLIENT_VERSION } from './client'
 import { SISU_BRAND, sisuProductSurfaces } from './logo'
+import { remoteControlCommand } from './remote-control'
 import { DEFAULT_API_BASE } from './store'
 import { defaultTuiIo, runTui } from './tui'
 import { fetchLatestVersion, formatUpdateNotice, installNpmPackage, maybeLatestUpdate, runUpdate } from './update'
@@ -64,6 +65,7 @@ Usage:
   sisu history
   sisu thread <conversation-id>
   sisu training --on|--off
+  sisu remote-control [status|stop] [--no-qr] [--root <dir>]
   sisu                 interactive TUI (思溯 / SiSu · 思有所溯)
   sisu --resume <id>          reopen a local pager session
   sisu --version
@@ -245,6 +247,11 @@ export async function runCli(
   if (command === 'model') {
     const name = args.find((item) => !item.startsWith('--')) || ''
     process.stdout.write(`${await setModelCommand(name, http)}\n`)
+    return 0
+  }
+  if (command === 'remote-control' || command === 'remote') {
+    const out = await remoteControlCommand(args.join(' '), { http })
+    process.stdout.write(`${out}\n`)
     return 0
   }
   if (command === 'training') {
