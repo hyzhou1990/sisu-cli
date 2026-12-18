@@ -10,6 +10,8 @@ crates/codegen/xai-grok-login/src/grok_auth_credentials.rs
 crates/codegen/xai-grok-login/src/lib.rs
 crates/codegen/xai-grok-login/src/manager/enrichment_sisu_tests.rs
 crates/codegen/xai-grok-login/src/manager/enrichment.rs
+crates/codegen/xai-grok-login/src/side_call_bearer.rs
+crates/codegen/xai-grok-login/src/side_call_bearer_sisu_tests.rs
 crates/codegen/xai-grok-login/src/sisu_access_point.rs
 crates/codegen/xai-grok-login/src/storage.rs
 crates/codegen/xai-grok-pager-bin/src/main.rs
