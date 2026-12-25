@@ -3711,6 +3711,364 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         _retag(bd_sm)
         self.assertEqual(self._run_tool("verify-bag", "--release-dir", str(bd_sm)).returncode, 2)
 
+    def test_real_world_single_pdf_resilience_and_verify_bag_scope(self) -> None:
+        """Real-world single-PDF audit fixes (discovered on MERS_Consensus_Route_Review_20261223.pdf):
+        - Self-bootstrapping single-command `preflight` returns `python_bin` in JSON.
+        - Smart `_compute_active_lanes`: pure PDF/manuscript package omits unused `lane_numeric_stats` (spreadsheet package keeps it).
+        - Single-file `verify-bag` supports BOTH `--root <exact_file>` AND `--root <shared_dir_with_unrelated_siblings>` (e.g. ~/Downloads),
+          while directory-mode audits still strictly reject extra unregistered files!
+        - `audit.rhai` surfaces real subagent error text & 503 prefill timeout diagnosis instead of generic fallback hints.
+        """
+        import fitz
+
+        dl_dir = self.base / "shared_downloads"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        pdf_fp = dl_dir / "MERS_Consensus_Route_Review.pdf"
+        (dl_dir / "unrelated_other_file.pdf").write_bytes(b"%PDF-1.4\n%sibling\n")
+        (dl_dir / "random_notes.txt").write_text("unrelated sibling in Downloads\n", encoding="utf-8")
+
+        doc = fitz.open()
+        p1 = doc.new_page()
+        p1.insert_text((50, 50), "MERS-CoV Consensus Design: 981 sequences (977 public + 4 Kazakhstan). 2020-2025: 56 sequences (5.7%).")
+        p2 = doc.new_page()
+        p2.insert_text((50, 50), "Fig. 1 Phylogenetic tree of Clade A / B / C.")
+        doc.save(pdf_fp)
+        doc.close()
+
+        pf = json.loads(self._run_tool("preflight", "--root", str(pdf_fp), "--run-id", "mers-sf-1", "--dpi", "100").stdout)
+        self.assertTrue(pf["ok"])
+        self.assertTrue(pf.get("python_bin") and Path(pf["python_bin"]).exists())
+        # Compact plain-text cache is written by scan/preflight so text lanes never load 1.5MB PDF/PNG images!
+        ext_txt_p = Path(pf.get("extracted_text_path") or "")
+        self.assertTrue(ext_txt_p.is_file(), f"extracted_text_path missing: {pf}")
+        ext_txt = json.loads(ext_txt_p.read_text(encoding="utf-8"))
+        self.assertEqual(ext_txt["document_count"], 1)
+        self.assertEqual(ext_txt["documents"][0]["type"], "pdf")
+        self.assertEqual(ext_txt["documents"][0]["page_count"], 2)
+        self.assertIn("981 sequences", ext_txt["documents"][0]["pages"][0]["text"])
+        self.assertIn("Phylogenetic tree", ext_txt["documents"][0]["pages"][1]["text"])
+        # Pure single-PDF has 0 spreadsheets -> must NOT waste a lane on lane_numeric_stats!
+        self.assertNotIn("lane_numeric_stats", pf["active_lanes"])
+        self.assertIn("lane_figures_wb", pf["active_lanes"])
+        self.assertIn("lane_claims_compliance", pf["active_lanes"])
+
+        # Spreadsheet package still activates lane_numeric_stats!
+        _, tab_lanes = pa._compute_active_lanes([{"rel_path": "Source Data.xlsx", "ext": ".xlsx", "category": "source_data"}])
+        self.assertIn("lane_numeric_stats", tab_lanes)
+
+        f_in = self.base / "mers_sf_findings.json"
+        f_in.write_text(json.dumps({
+            "run_id": "mers-sf-1",
+            "manifest_fingerprint": pf["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "audit_completed": True,
+            "findings": [],
+            "coverage": [{"item": "MERS PDF", "source_files": "MERS_Consensus_Route_Review.pdf", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "passed_controls": ["977 + 4 = 981 序列总数核对一致"],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        exp = json.loads(self._run_tool("export-report", "--findings", str(f_in), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean").stdout)
+        self.assertTrue(exp["ok"] and exp["published"])
+        self.assertEqual(exp["decision"], "GO")
+        rel_dir = Path(exp["release_dir"])
+        self.assertIn("Audit-Scope: single-file", (rel_dir / "bag-info.txt").read_text(encoding="utf-8"))
+
+        # Single-file verify-bag PASSES with --root <exact_file> AND --root <shared_downloads_dir_with_siblings>!
+        r_vb_file = self._run_tool("verify-bag", "--release-dir", str(rel_dir), "--root", str(pdf_fp))
+        self.assertEqual(r_vb_file.returncode, 0, r_vb_file.stdout)
+        self.assertEqual(json.loads(r_vb_file.stdout)["checked_sources"], 1)
+
+        r_vb_dir = self._run_tool("verify-bag", "--release-dir", str(rel_dir), "--root", str(dl_dir))
+        self.assertEqual(r_vb_dir.returncode, 0, r_vb_dir.stdout)
+        self.assertEqual(json.loads(r_vb_dir.stdout)["checked_sources"], 1)
+
+        # Tampering the single file MUST still fail verify-bag!
+        orig_bytes = pdf_fp.read_bytes()
+        try:
+            pdf_fp.write_bytes(orig_bytes + b"\n%tampered")
+            r_vb_tam = self._run_tool("verify-bag", "--release-dir", str(rel_dir), "--root", str(pdf_fp))
+            self.assertEqual(r_vb_tam.returncode, 2, r_vb_tam.stdout)
+        finally:
+            pdf_fp.write_bytes(orig_bytes)
+
+        # xai-workflow writes `write_scratch_file` under `<SISU_HOME>/engine/sessions/.../workflows/wf_*/scratch/<name>`
+        # and returns relative `"scratch/<name>"` — `save-checkpoint` MUST resolve it cleanly with strict run_id + nonce!
+        wf_scratch = self.sisu_home / "engine" / "sessions" / "%2Ftmp%2Fdemo" / "sess-1" / "workflows" / "wf_demo123" / "scratch"
+        wf_scratch.mkdir(parents=True, exist_ok=True)
+        (wf_scratch / "phase2_checkpoint.json").write_text(
+            json.dumps({
+                "run_id": "mers-sf-1",
+                "checkpoint_nonce": "nonce-abc-123",
+                "manifest_fingerprint": pf["manifest_fingerprint"],
+                "manifest_revision": 0,
+                "audit_completed": False,
+                "findings": [],
+                "coverage": [],
+                "passed_controls": [],
+                "limitations": [],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_sc_bad = self._run_tool(
+            "save-checkpoint", "--run-dir", pf["run_dir"], "--run-id", "mers-sf-1",
+            "--phase", "Parallel Audit", "--input", "scratch/phase2_checkpoint.json", "--nonce", "wrong-nonce",
+        )
+        self.assertEqual(r_sc_bad.returncode, 2, f"Wrong nonce must fail: {r_sc_bad.stdout}")
+        r_sc_ok = self._run_tool(
+            "save-checkpoint", "--run-dir", pf["run_dir"], "--run-id", "mers-sf-1",
+            "--phase", "Parallel Audit", "--input", "scratch/phase2_checkpoint.json", "--nonce", "nonce-abc-123",
+        )
+        self.assertEqual(r_sc_ok.returncode, 0, f"Relative xai-workflow scratch path must resolve: {r_sc_ok.stdout}")
+        sc_ok_j = json.loads(r_sc_ok.stdout)
+        self.assertTrue(sc_ok_j["ok"] and Path(sc_ok_j["checkpoint_path"]).is_file())
+
+        self.assertEqual(self._run_tool("unlock", "--run-id", "mers-sf-1", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"]).returncode, 0)
+
+        # Cold-start probe timeout >= 60s (macOS Gatekeeper dyld scan on pymupdf/onnxruntime/cv2) & system-Python discovery
+        import inspect
+        self.assertIn("timeout: int = 60", inspect.getsource(pa._probe_python_imports))
+        disc_py, disc_probe = pa._discover_ready_system_python(set())
+        self.assertTrue(disc_py and Path(disc_py).exists() and all(disc_probe.values()), f"Expected ready system python, got {(disc_py, disc_probe)!r}")
+
+        # Static contract check on audit.rhai: single-command Phase 1 + real error surfacing + 503 diagnosis + extracted_text + no todo_write
+        rhai_src = (Path(__file__).resolve().parent.parent / "workflows" / "audit.rhai").read_text(encoding="utf-8")
+        self.assertIn("fn format_failure_report", rhai_src)
+        self.assertIn("预填充超时", rhai_src)
+        self.assertIn("Run THIS SINGLE terminal command immediately", rhai_src)
+        self.assertIn("extracted_text_path", rhai_src)
+        self.assertIn("Do NOT call `todo_write`", rhai_src)
+        self.assertLess(
+            rhai_src.index("inv.ok == false"),
+            rhai_src.index('inv_mirror_dir == ""'),
+            "audit.rhai must check inv.ok==false / inv.error BEFORE inv_mirror_dir==''!",
+        )
+
+    def test_opus56_real_pdf_review_p0_p1_p2_hardening(self) -> None:
+        """Regression tests for ALL Claude Opus 5.6 findings on the real-PDF bugfix PR:
+        - P0: Symlinked venv re-exec compares unresolved abspath (NOT .resolve()), and core_missing fails if no re-exec.
+        - P1-1: Image-only PDF & >20k DOCX table cell emit coverage_warnings and mark extracted_text truncated=True.
+        - P1-2 & P1-3: audit.rhai gates Phase 3 on p2_ckpt_ok and Phase 3b (--review) on p3_ckpt_ok using fixed run_dir paths.
+        - P1-4: Lock error containing '503' (e.g. run-20261225T150312Z) is diagnosed as lock, NOT HTTP 503.
+        - P2-1: verify-bag rejects duplicate Audit-Scope tags, single-file scope with !=1 source, and file --root on directory bag.
+        - P2-2: save-checkpoint rejects symlinks and '..' traversal on both direct & workflow scratch paths.
+        """
+        import docx
+        import fitz
+        import io
+        import shutil as _sh
+        from PIL import Image
+
+        # P0: Real symlinked Python interpreter (same .resolve() as sys.executable, different abspath) MUST trigger re-exec!
+        sym_dir = self.base / "sym_venv" / "bin"
+        sym_dir.mkdir(parents=True)
+        sym_py = sym_dir / "python"
+        sym_py.symlink_to(sys.executable)
+        self.assertEqual(sym_py.resolve(), Path(sys.executable).resolve())
+        self.assertNotEqual(os.path.abspath(str(sym_py)), os.path.abspath(sys.executable))
+        import inspect
+        pf_src = inspect.getsource(pa.cmd_preflight)
+        self.assertIn("os.path.abspath(py_target) != os.path.abspath(sys.executable)", pf_src)
+        self.assertNotIn("Path(py_target).resolve() != Path(sys.executable).resolve()", pf_src)
+        # Also verify core_missing fails loudly whenever no re-exec occurred (even if ensure-env returned ok=True!)
+        self.assertIn("if core_missing:", pf_src)
+        self.assertNotIn("if core_missing and not (rc_env == 0", pf_src)
+
+        # Real subprocess test: force missing core module via sitecustomize/runner, symlinked venv resolves to real sys.executable -> re-exec succeeds!
+        p0_pkg = self.base / "p0_sym_pkg"
+        p0_pkg.mkdir()
+        (p0_pkg / "note.txt").write_text("hello\n", encoding="utf-8")
+        # Create a managed venv dir whose bin/python is a symlink to sys.executable
+        managed_venv_bin = self.sisu_home / "tools" / "paper_audit" / "venv" / "bin"
+        managed_venv_bin.mkdir(parents=True, exist_ok=True)
+        managed_py = managed_venv_bin / "python"
+        managed_py.symlink_to(sys.executable)
+        # Simulate missing openpyxl in parent process ONLY (child re-exec via managed_py has normal imports!)
+        p0_driver = (
+            "import builtins, importlib, sys; "
+            "orig_imp = importlib.import_module; "
+            "importlib.import_module = (lambda n, *a, **kw: (_ for _ in ()).throw(ImportError('sim')) if n == 'openpyxl' else orig_imp(n, *a, **kw)); "
+            f"sys.path.insert(0, {str(PAPER_AUDIT.parent)!r}); "
+            "import paper_audit as pa; "
+            f"sys.argv = [{str(PAPER_AUDIT)!r}, 'preflight', '--root', {str(p0_pkg)!r}, '--run-id', 'p0-sym-1', '--no-lock']; "
+            "raise SystemExit(pa.main())"
+        )
+        r_p0 = subprocess.run([sys.executable, "-c", p0_driver], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r_p0.returncode, 0, f"Symlinked venv re-exec failed: {r_p0.stdout}\n{r_p0.stderr}")
+        p0_out = json.loads(r_p0.stdout.strip().splitlines()[-1])
+        self.assertTrue(p0_out["ok"])
+        self.assertEqual(os.path.abspath(p0_out["python_bin"]), os.path.abspath(str(managed_py)))
+
+        # P1-1: Image-only PDF & DOCX with >20,000-char table cell emit coverage_warnings & truncated=True
+        p1_dir = self.base / "p1_trunc_pkg"
+        p1_dir.mkdir()
+        img_pdf = p1_dir / "manuscript_scanned.pdf"
+        pdoc = fitz.open()
+        pg = pdoc.new_page()
+        buf = io.BytesIO()
+        Image.new("RGB", (120, 80), color=(240, 240, 240)).save(buf, "PNG")
+        pg.insert_image(fitz.Rect(20, 20, 220, 140), stream=buf.getvalue())
+        pdoc.save(img_pdf)
+        pdoc.close()
+
+        big_docx = p1_dir / "big_table.docx"
+        wd = docx.Document()
+        wd.add_paragraph("Short intro.")
+        tb = wd.add_table(rows=1, cols=1)
+        tb.cell(0, 0).text = "A" * 25_000
+        wd.save(big_docx)
+
+        pf1 = json.loads(self._run_tool("preflight", "--root", str(p1_dir), "--run-id", "p1-trunc-1", "--dpi", "100").stdout)
+        sc1 = json.loads(Path(pf1["scan_summary_path"]).read_text(encoding="utf-8"))
+        warn_checks = {w.get("check") for w in sc1.get("coverage_warnings") or []}
+        self.assertIn("pdf_image_only", warn_checks)
+        self.assertIn("extracted_text_truncated", warn_checks)
+        ext1 = json.loads(Path(pf1["extracted_text_path"]).read_text(encoding="utf-8"))
+        docx_rec = [d for d in ext1["documents"] if d["type"] == "docx"][0]
+        self.assertTrue(docx_rec["truncated"], "DOCX with >20k table cell must set truncated=True")
+
+        # P2-2: Non-vacuous save-checkpoint rejection tests (regular valid file PASSES; symlink & '..' traversal FAIL with exact reasons!)
+        valid_ckpt_payload = {
+            "run_id": "p1-trunc-1",
+            "checkpoint_nonce": "valid-nonce-1",
+            "manifest_fingerprint": pf1["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "audit_completed": False,
+            "findings": [],
+            "coverage": [],
+            "passed_controls": [],
+            "limitations": [],
+        }
+        real_f = self.base / "real_ckpt.json"
+        real_f.write_text(json.dumps(valid_ckpt_payload, ensure_ascii=False), encoding="utf-8")
+        # Control: regular file succeeds!
+        r_ctrl_ck = self._run_tool(
+            "save-checkpoint", "--run-dir", pf1["run_dir"], "--run-id", "p1-trunc-1",
+            "--phase", "P2", "--input", str(real_f), "--nonce", "valid-nonce-1",
+        )
+        self.assertEqual(r_ctrl_ck.returncode, 0, f"Control regular checkpoint must succeed: {r_ctrl_ck.stdout}")
+
+        sym_f = self.base / "sym_ckpt.json"
+        sym_f.symlink_to(real_f)
+        r_sym = self._run_tool(
+            "save-checkpoint", "--run-dir", pf1["run_dir"], "--run-id", "p1-trunc-1",
+            "--phase", "P2", "--input", str(sym_f), "--nonce", "valid-nonce-1",
+        )
+        self.assertEqual(r_sym.returncode, 2)
+        self.assertIn("symlink", r_sym.stdout.lower())
+
+        # Run from a subdir where `../real_ckpt.json` ACTUALLY EXISTS so traversal rejection is non-vacuous!
+        sub_cwd = self.base / "sub_cwd"
+        sub_cwd.mkdir()
+        r_trav = subprocess.run(
+            [sys.executable, str(PAPER_AUDIT), "save-checkpoint", "--run-dir", pf1["run_dir"], "--run-id", "p1-trunc-1", "--phase", "P2", "--input", "../real_ckpt.json", "--nonce", "valid-nonce-1"],
+            cwd=str(sub_cwd), capture_output=True, text=True, env=self.env,
+        )
+        self.assertEqual(r_trav.returncode, 2)
+        self.assertIn("traversal", r_trav.stdout.lower())
+
+        r_scr_trav = self._run_tool(
+            "save-checkpoint", "--run-dir", pf1["run_dir"], "--run-id", "p1-trunc-1",
+            "--phase", "P2", "--input", "scratch/../real_ckpt.json", "--nonce", "valid-nonce-1",
+        )
+        self.assertEqual(r_scr_trav.returncode, 2)
+        self.assertIn("traversal", r_scr_trav.stdout.lower())
+
+        wf_scr_sym = self.sisu_home / "engine" / "sessions" / "%2Ftmp%2Fsym" / "s1" / "workflows" / "wf_sym" / "scratch"
+        wf_scr_sym.mkdir(parents=True, exist_ok=True)
+        (wf_scr_sym / "evil.json").symlink_to(real_f)
+        r_wf_sym = self._run_tool(
+            "save-checkpoint", "--run-dir", pf1["run_dir"], "--run-id", "p1-trunc-1",
+            "--phase", "P2", "--input", "scratch/evil.json", "--nonce", "valid-nonce-1",
+        )
+        self.assertEqual(r_wf_sym.returncode, 2)
+        self.assertIn("not found", r_wf_sym.stdout.lower())
+
+        # P2-1: Export directory bag (2 files) -> untouched retagged copy PASSES; duplicate Audit-Scope, single-file on 2-file bag,
+        #       file --root on directory bag, and unregistered extra file in directory mode ALL FAIL with specific errors!
+        f_p2 = self.base / "p2_dir_f.json"
+        f_p2.write_text(json.dumps({
+            "run_id": "p1-trunc-1", "manifest_fingerprint": pf1["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "coverage": [
+                {"item": "scanned", "source_files": "manuscript_scanned.pdf", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "big_table", "source_files": "big_table.docx", "status": "已核查，未发现明确错误", "note": "ok"},
+            ],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        exp2 = json.loads(self._run_tool("export-report", "--findings", str(f_p2), "--manifest", pf1["manifest_path"], "--out-dir", pf1["out_dir"], "--clean").stdout)
+        rel2 = Path(exp2["release_dir"])
+
+        def _retag_local(bd: Path) -> None:
+            tfs = ["bagit.txt", "bag-info.txt", "manifest-sha256.txt", "source-manifest-sha256.txt", "ro-crate-metadata.json"]
+            (bd / "tagmanifest-sha256.txt").write_text(
+                "\n".join(f"{pa.sha256_file(bd / tf)}  {tf}" for tf in tfs) + "\n", encoding="utf-8"
+            )
+
+        # Control: untouched retagged copy PASSES!
+        bd_ctrl = self.base / "bag_ctrl_ok"
+        _sh.copytree(rel2, bd_ctrl)
+        _retag_local(bd_ctrl)
+        r_ctrl_bag = self._run_tool("verify-bag", "--release-dir", str(bd_ctrl), "--root", str(p1_dir))
+        self.assertEqual(r_ctrl_bag.returncode, 0, f"Untouched retagged bag must pass: {r_ctrl_bag.stdout}")
+
+        # Directory mode still strictly rejects unregistered extra files!
+        extra_dir = self.base / "p1_extra_dir"
+        _sh.copytree(p1_dir, extra_dir, ignore=_sh.ignore_patterns("_audit_output*"))
+        (extra_dir / "unregistered_extra.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        r_extra = self._run_tool("verify-bag", "--release-dir", str(rel2), "--root", str(extra_dir))
+        self.assertEqual(r_extra.returncode, 2)
+        self.assertIn("unregistered extra file", r_extra.stdout)
+
+        # File --root against a directory bag MUST fail!
+        r_froot = self._run_tool("verify-bag", "--release-dir", str(rel2), "--root", str(img_pdf))
+        self.assertEqual(r_froot.returncode, 2)
+        self.assertIn("Audit-Scope", r_froot.stdout)
+
+        # Duplicate Audit-Scope tag MUST fail!
+        bd_dup = self.base / "bag_dup_scope"
+        _sh.copytree(rel2, bd_dup)
+        (bd_dup / "bag-info.txt").write_text((bd_dup / "bag-info.txt").read_text(encoding="utf-8") + "Audit-Scope: single-file\n", encoding="utf-8")
+        _retag_local(bd_dup)
+        r_dup = self._run_tool("verify-bag", "--release-dir", str(bd_dup))
+        self.assertEqual(r_dup.returncode, 2)
+        self.assertIn("duplicate Audit-Scope", r_dup.stdout)
+
+        # Forging Audit-Scope: single-file on a 2-file bag MUST fail!
+        bd_sf2 = self.base / "bag_sf_2files"
+        _sh.copytree(rel2, bd_sf2)
+        (bd_sf2 / "bag-info.txt").write_text(
+            (bd_sf2 / "bag-info.txt").read_text(encoding="utf-8").replace("Audit-Scope: directory", "Audit-Scope: single-file"),
+            encoding="utf-8",
+        )
+        _retag_local(bd_sf2)
+        r_sf2 = self._run_tool("verify-bag", "--release-dir", str(bd_sf2))
+        self.assertEqual(r_sf2.returncode, 2)
+        self.assertIn("exactly 1 source", r_sf2.stdout)
+
+        self.assertEqual(self._run_tool("unlock", "--run-id", "p1-trunc-1", "--manifest", pf1["manifest_path"], "--lock-token", pf1["lock_token"]).returncode, 0)
+
+        # P1-2, P1-3, P1-4, P1-NEW (Phase 4 unlock command outside format_failure_report), P2-1/2/4 static contracts on audit.rhai
+        rhai_src = (Path(__file__).resolve().parent.parent / "workflows" / "audit.rhai").read_text(encoding="utf-8")
+        self.assertIn("if p2_ckpt_ok {", rhai_src)
+        p2_gate_block = rhai_src[rhai_src.index("if p2_ckpt_ok {") : rhai_src.index("if p2_ckpt_ok {") + 400]
+        self.assertIn('label: "audit-verifier"', p2_gate_block)
+        self.assertIn("if interactive_rebuttal && p3_ckpt_ok && final_bundle.unverified_fallback != true {", rhai_src)
+        self.assertNotIn('err_txt.contains("503")', rhai_src, "Bare '503' check falsely matches run IDs like T150312Z!")
+        self.assertIn('err_txt.contains("HTTP 503")', rhai_src)
+        self.assertIn('err_txt.contains("unlock --run-id")', rhai_src)
+        self.assertNotIn('err_txt.contains("unlock")', rhai_src)
+        self.assertLess(
+            rhai_src.index('err_txt.contains("已被审计任务")'),
+            rhai_src.index('err_txt.contains("HTTP 503")'),
+            "Lock error check MUST run BEFORE HTTP 503 diagnosis!",
+        )
+        # Phase 4 failure MUST append unlock_cmd_str OUTSIDE format_failure_report so 503/lock branches never swallow it!
+        p4_fail_sec = rhai_src[rhai_src.index("Phase 4（确定性报告导出与完整性解锁）") : rhai_src.index("Phase 4（确定性报告导出与完整性解锁）") + 500]
+        self.assertIn(") + (if eu_ok {", p4_fail_sec)
+        self.assertIn("unlock_cmd_str", p4_fail_sec)
+        self.assertIn("type_of(res.error)", rhai_src)
+        self.assertIn("inv.ok != true && type_of(inv.error)", rhai_src)
+
 
 if __name__ == "__main__":
     unittest.main()
