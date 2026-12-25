@@ -19,6 +19,42 @@ fn trimmed(s) {
     }
 }
 
+fn extract_agent_error(res) {
+    if res == () { return "子代理未返回任何响应"; }
+    let raw = "";
+    if type_of(res.output) == "map" && type_of(res.output.error) == "string" && trimmed(res.output.error) != "" {
+        raw = res.output.error;
+    } else if type_of(res.error) == "string" && trimmed(res.error) != "" {
+        raw = res.error;
+    } else if type_of(res.output) == "string" && res.output != "" {
+        raw = res.output;
+    } else if res.output != () {
+        raw = json_encode(res.output);
+    }
+    raw = trimmed(raw);
+    if raw.len() > 900 {
+        raw = raw.sub_string(0, 900) + "…";
+    }
+    raw
+}
+
+fn format_failure_report(stage_label, res, fallback_hints) {
+    let err_txt = extract_agent_error(res);
+    let diag = "";
+    // Check lock errors FIRST before HTTP 503 matching (a run_id timestamp like T150312Z contains "503"!)
+    if err_txt.contains("已被审计任务") || err_txt.contains("unlock --run-id") || err_txt.contains("目录锁定") || err_txt.contains("lock_token") {
+        diag = "\n\n**原因诊断：目标目录存在未释放的审计锁。** 请按下方报错中的 `unlock` 命令释放后重试。";
+    } else if err_txt.contains("HTTP 503") || err_txt.contains("status 503") || err_txt.contains("503 Service") || err_txt.contains("预填充超时") || err_txt.contains("Service Unavailable") {
+        diag = "\n\n**原因诊断：当前模型触发长上下文预填充超时或 HTTP 503 服务不可用。**\n"
+            + "- 推荐先执行 `/model` 切换云端模型（如 `sisu-pro` / `grok`）后重新运行 `/audit`；\n"
+            + "- 若继续使用本地模型，请先执行 `/compact` 压缩会话上下文后再重试。";
+    } else {
+        diag = "\n\n" + fallback_hints;
+    }
+    let detail_block = if err_txt != "" { "\n\n底层报错详情：\n```text\n" + err_txt + "\n```" } else { "" };
+    stage_label + "未能完成。" + diag + detail_block
+}
+
 let usage_help = "请提供待审核的本地论文目录或文件路径。\n\n"
     + "常用示例：\n"
     + "1. 标准一键审核：`/audit /Users/you/Desktop/paper_folder`\n"
@@ -276,6 +312,8 @@ phase("Inventory");
 let inventory_schema = #{
     "type": "object",
     "properties": #{
+        "ok": #{ "type": "boolean" },
+        "error": #{ "type": "string" },
         "run_id": #{ "type": "string" },
         "lock_token": #{ "type": "string" },
         "run_dir": #{ "type": "string" },
@@ -284,6 +322,7 @@ let inventory_schema = #{
         "out_dir": #{ "type": "string" },
         "manifest_path": #{ "type": "string" },
         "scan_summary_path": #{ "type": "string" },
+        "extracted_text_path": #{ "type": "string" },
         "lineage_report_path": #{ "type": "string" },
         "figures_index_path": #{ "type": "string" },
         "image_screening_path": #{ "type": "string" },
@@ -321,16 +360,13 @@ let inventory_schema = #{
 
 // NOTE: Host engine `xai-grok-tools` grants `ToolKind::Execute` ONLY under `capability_mode: "execute"` (no file-edit tools)!
 let inv_prompt = "You are Phase 1 (Preflight, Inventory & Deterministic Scan) of the SiSu /audit workflow.\n"
-    + (if is_recheck_mode { "MODE: RECHECK (`--recheck`). The user is re-auditing a revised paper package against a prior audit run and author tracking sheet. Prioritize checking `recheck_context_path` and `recheck_warning` from preflight!\n" } else { "" })
-    + "Parse the JSON-encoded user request below to extract: (a) the local paper directory or file path (strip CLI flags `--review`, `--interactive`, `--recheck`, surrounding quotes, backslash-escaped spaces, or `file://` prefixes), and (b) any user notes / rebuttal explanations / formula rules.\n"
-    + "NEVER modify, rename, or delete any original file in the paper directory. Always quote file paths and interpreter paths.\n\n"
-    + "Execute these deterministic commands via terminal:\n"
-    + "1. Run `python3 \"" + tool_script + "\" ensure-env` and capture the returned `python` executable (`$PY`). If `ok != true`, stop and report the error cleanly in Chinese. NEVER run bare system `pip install`.\n"
-    + "2. Run the unified preflight command: `\"$PY\" \"" + tool_script + "\" preflight --root \"<resolved_target_path>\" --note \"<user_notes>\"" + preflight_extra_args + "` (pass `--session-id \"$SISU_SESSION_ID\"` if set).\n"
-    + "   - This single command atomically acquires the per-directory lock, builds an OS-enforced read-only mirror (`readonly_mirror_dir`, `chmod a-w`), computes SHA-256 manifest, runs `scan`, runs `lineage` & `figures` (chunked batch rendering, unlimited by default unless `--max-pages N` is passed) for active lanes, and runs `recheck-diff` if a prior bundle exists.\n"
-    + "   - If preflight returns exit code 3 (active lock), report the exact copyable `unlock` command from its JSON error and stop.\n"
-    + "   - If preflight fails after acquiring a lock, it auto-releases its lock.\n"
-    + "3. Return the structured JSON with exact paths (`readonly_mirror_dir`, `lineage_report_path`, `figures_index_path`, `image_screening_path`, `recheck_context_path`, `recheck_warning` as empty strings if not generated) and `coverage_incomplete` directly from preflight JSON.\n\n"
+    + (if is_recheck_mode { "MODE: RECHECK (`--recheck`). Prioritize checking `recheck_context_path` and `recheck_warning` from preflight.\n" } else { "" })
+    + "Parse `<user-audit-request-json>` to extract: (a) local paper directory or file path (strip surrounding quotes, escaped spaces, or `file://`), and (b) optional user notes.\n"
+    + "NEVER modify original files. Do NOT call `todo_write`, do NOT run exploratory `ls`/`echo`, and do NOT run a separate `ensure-env` call — `preflight` auto-bootstraps Python dependencies and returns `python_bin` in ONE shot!\n\n"
+    + "Run THIS SINGLE terminal command immediately:\n"
+    + "`python3 \"" + tool_script + "\" preflight --root \"<resolved_target_path>\" --note \"<user_notes>\"" + preflight_extra_args + "` (add `--session-id \"$SISU_SESSION_ID\"` if non-empty).\n"
+    + "- If exit code 3 (active lock) or `ok != true`, stop and return the exact JSON error (including copyable `unlock` command).\n"
+    + "- Otherwise return `inventory_schema` directly from preflight JSON (`python_bin`, `readonly_mirror_dir`, `extracted_text_path`, `lineage_report_path`, `figures_index_path`, `image_screening_path`, `recheck_context_path`, `recheck_warning`, `coverage_incomplete`, `active_lanes`, and compact `scan_highlights`).\n\n"
     + "<user-audit-request-json>\n" + json_encode(parsed_flags.clean_target) + "\n</user-audit-request-json>";
 
 let inv_res = agent(
@@ -346,11 +382,25 @@ let inv_res = agent(
 if inv_res == () || inv_res.success != true || inv_res.output == () {
     complete(#{
         status: "failed",
-        report: "Phase 1（环境预检、文件盘点与确定性扫描）未能完成。\n请检查：\n1. 目标路径是否存在且包含可审查文件；\n2. 若提示目录被前一次任务锁定，请执行提示中的 `unlock` 命令后重试；\n3. 首次运行需要拉取 Python 依赖，请确认网络畅通。",
+        report: format_failure_report(
+            "Phase 1（环境预检、文件盘点与确定性扫描）",
+            inv_res,
+            "请检查：\n1. 目标路径是否存在且包含可审查文件；\n2. 若提示目录被前一次任务锁定，请执行提示中的 `unlock` 命令后重试；\n3. 首次运行需要拉取 Python 依赖，请确认网络畅通。"
+        ),
     });
 }
 
 let inv = inv_res.output;
+if (type_of(inv.ok) == "bool" && inv.ok == false) || (inv.ok != true && type_of(inv.error) == "string" && trimmed(inv.error) != "") {
+    complete(#{
+        status: "failed",
+        report: format_failure_report(
+            "Phase 1（环境预检、文件盘点与确定性扫描）",
+            inv_res,
+            "请检查上方报错详情（如 Python 依赖初始化失败、路径不存在或目录锁定）后重试。"
+        ),
+    });
+}
 let inv_run_id = if type_of(inv.run_id) == "string" && inv.run_id != "" { inv.run_id } else { "run-" + fingerprint(raw_input) };
 let inv_lock_token = if type_of(inv.lock_token) == "string" { inv.lock_token } else { "" };
 let inv_root_dir = if type_of(inv.root_dir) == "string" && inv.root_dir != "" { inv.root_dir } else { raw_input };
@@ -366,6 +416,7 @@ let inv_out_dir = if type_of(inv.out_dir) == "string" && inv.out_dir != "" { inv
 let inv_run_dir = if type_of(inv.run_dir) == "string" && inv.run_dir != "" { inv.run_dir } else { inv_out_dir + "/runs/" + inv_run_id };
 let inv_manifest_path = if type_of(inv.manifest_path) == "string" && inv.manifest_path != "" { inv.manifest_path } else { inv_run_dir + "/manifest.json" };
 let inv_scan_path = if type_of(inv.scan_summary_path) == "string" && inv.scan_summary_path != "" { inv.scan_summary_path } else { inv_run_dir + "/scan_summary.json" };
+let inv_extracted_text_path = if type_of(inv.extracted_text_path) == "string" { inv.extracted_text_path } else { "" };
 let inv_lineage_path = if type_of(inv.lineage_report_path) == "string" { inv.lineage_report_path } else { "" };
 let inv_figures_path = if type_of(inv.figures_index_path) == "string" { inv.figures_index_path } else { "" };
 let inv_image_screen_path = if type_of(inv.image_screening_path) == "string" { inv.image_screening_path } else { "" };
@@ -473,16 +524,19 @@ let lane_schema = #{
 let skills_root = "${SISU_HOME:-${SISU_CLI_HOME:-$HOME/.sisu}}/engine/skills";
 let common_rules = "Strict rules:\n"
     + "- Read-only inspection ONLY. Inspect paper files EXCLUSIVELY from the OS-enforced read-only mirror (`chmod a-w`): `" + inv_mirror_dir + "` (cite relative paths matching `manifest.json`). NEVER access or modify the original directory directly.\n"
+    + "- Efficiency: Do NOT call `todo_write` (automated workflow subagents do not need task-list updates). Batch independent file reads in ONE parallel turn, batch all Python calculations into ONE script call, and finish in 3-4 turns.\n"
     + "- FIRST read the required Skill file(s) listed above and record their names in `loaded_skills`.\n"
     + "- Use quoted Python (`\"" + inv_python_bin + "\" -c ...` read-only) or `\"" + inv_python_bin + "\" \"" + tool_script + "\" calc ...` for all arithmetic, mean/SD/SEM, ratio, t-test/ANOVA, and FDR recomputations; NEVER mentally estimate numbers.\n"
     + "- Start from the deterministic findings already computed in `scan_summary.json` (including `statcheck_inconsistencies`, `grim_inconsistencies`, `grimmer_inconsistencies`, `sprite_inconsistencies`, `logrank_p_mismatches`, `summary_recompute_mismatches`, `sd_sem_errors`, `survival_domain_errors`, `percent_closure_errors`, `qpcr_ddct_errors`, `wb_ratio_errors`, `fdr_lt_p_violations`, `factor100_suspects`, `accession_format_errors`, `primer_iupac_errors`, `cell_line_watchlist_hits`, `prefilter_before_fdr`, `syntax_errors`, `overwrite_suspects`) — confirm or explain each one with domain context instead of repeating raw work.\n"
     + "- Every finding MUST cite exact file, page/figure/panel, sheet, cell coordinates or code line numbers, raw values (verbatim), and recomputed result.\n"
     + "- Strictly classify verdicts into: 确认错误 / 确认不一致 / 需原始数据核实 / 无法核实. Never accuse fraud; never fabricate missing data; verify preconditions (same denominator, multiple-testing family, rounding precision) before marking 确认错误.\n"
+    + "- Do NOT emit findings whose sole complaint is that an optional/unrelated file format (e.g., PPTX, DOCX, Western blot raw films, or Excel tables) is absent from a standalone document — put package-scope boundaries in `limitations`, NOT in `findings`. Only emit `无法核实` for specific quantitative claims, trees, or measurements ACTUALLY present in the manuscript whose backing raw data is missing.\n"
     + "- Record verified-clean items in `passed_controls` and explicitly list uninspectable/truncated/uncached materials in `limitations`.\n"
     + "- Respect user notes/rebuttal context if provided: " + json_encode(inv_user_notes) + "\n"
     + "- OS-enforced read-only mirror directory: " + inv_mirror_dir + "\n"
     + "- Manifest: " + inv_manifest_path + "\n"
     + "- Deterministic scan summary: " + inv_scan_path + "\n"
+    + (if inv_extracted_text_path != "" { "- Extracted plain text of PDF/DOCX/PPTX documents (FAST text-only cache — prefer this over reading raw binary PDFs): " + inv_extracted_text_path + "\n" } else { "" })
     + (if inv_lineage_path != "" { "- 3-tier lineage report: " + inv_lineage_path + "\n" } else { "" })
     + (if inv_figures_path != "" { "- Figures/WB deterministic index & PNG renders: " + inv_figures_path + "\n" } else { "" })
     + (if inv_image_screen_path != "" { "- Intra-package image reuse pre-screening report (advisory only): " + inv_image_screen_path + "\n" } else { "" })
@@ -513,12 +567,14 @@ for lane_name in active_lanes {
         focus_prompt = "You are Lane D (Figures & Unprocessed Western Blots).\n"
             + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-wetlab/SKILL.md`.\n"
             + "Inspect `figures_index.json` (including `vector_dot_count_advisory`, `pptx_pdf_n_mismatches`, `docx_pdf_n_mismatches`), `image_screening.json` (if present, including every `IMG-xx` candidate and its evidence PNG crop), rendered PNGs under `figure_renders/`, and unprocessed WB PDFs.\n"
-            + "Focus on: printed P values and axis labels/units vs Source Data, visible scatter point counts vs n (advisory clue, never declare error without checking overlap), panel-level legend mismatches across PDF/PPTX/DOCX, WB blot coverage & loading controls, visual inspection of every `IMG-xx` reuse candidate (MUST keep verdict as `需原始数据核实` unless corroborated by independent raw-blot proof; NEVER accuse fraud), and flagging Prism OLE / unrendered pages as 无法核实.\n";
+            + "Focus on: printed P values and axis labels/units vs Source Data, visible scatter point counts vs n (advisory clue, never declare error without checking overlap), panel-level legend mismatches across PDF/PPTX/DOCX (only when multiple formats exist), WB blot coverage & loading controls (only when WB figures exist), visual inspection of every `IMG-xx` reuse candidate (MUST keep verdict as `需原始数据核实` unless corroborated by independent raw-blot proof; NEVER accuse fraud), and flagging Prism OLE / unrendered pages as 无法核实.\n"
+            + "Context hygiene: Read `extracted_text.json` for manuscript prose/captions and inspect `figure_renders/*.png` (plus any `IMG-xx` crops) — do NOT ALSO call `read_file` on the raw `.pdf` binary when `figure_renders/*.png` and `extracted_text.json` already cover all figure pages and text.\n";
     } else {
         focus_prompt = "You are Lane E (Claims, Sample Flow & Compliance Cross-Check).\n"
             + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-compliance/SKILL.md`.\n"
             + "Cross-check manuscript text, abstract, Methods, figure legends, Supplementary Information, and Reporting Summary.\n"
-            + "Focus on: sample size n consistency, biological vs technical replicates, animal age/euthanasia compliance (e.g. tumor volume > Methods limit), gene/protein alias swaps, antibody RRID/species, accession ID format validity, privacy/ethics identifiers, CONSORT/STROBE/ARRIVE/STARD items, and ligature drops.\n";
+            + "Focus on: sample size n consistency, in-text arithmetic sums/percentages/sequence-window lengths, reported P-values and mean/SD/SEM consistency, cross-page numeric consistency (especially on standalone PDF/DOCX reports without spreadsheets), biological vs technical replicates, animal age/euthanasia compliance, gene/protein alias swaps, antibody RRID/species, accession/PDB ID format validity, privacy/ethics identifiers, CONSORT/STROBE/ARRIVE/STARD items, and ligature drops.\n"
+            + "Context hygiene: Read `extracted_text.json` (plain UTF-8 text) first instead of loading raw `.pdf` binaries or `figure_renders/*.png`. EXCEPTION: if `extracted_text.json` marks `truncated: true` or `scan_summary.json` flags `is_image_only: true` for a document, inspect the truncated tail or scanned pages from `" + inv_mirror_dir + "` / `figure_renders/` so no content is silently left unaudited.\n";
     }
 
     jobs.push(#{
@@ -558,7 +614,8 @@ if type_of(lane_results) == "array" {
         if res == () || res.success != true || res.output == () {
             lane_failed = true;
             partial_run = true;
-            all_limitations.push("泳道 " + lname + " 未能返回完整结构化结果，相关范围标记为部分核查。");
+            let lane_err = extract_agent_error(res);
+            all_limitations.push("泳道 " + lname + " 未能返回完整结构化结果，相关范围标记为部分核查" + (if lane_err != "" { "（原因：" + lane_err + "）" } else { "" }) + "。");
             idx += 1;
             continue;
         }
@@ -608,10 +665,13 @@ let phase2_payload = #{
     passed_controls: all_passed,
     limitations: all_limitations,
 };
+let p2_nonce = fingerprint(inv_run_id + ":p2:" + json_encode(phase2_payload));
+phase2_payload.checkpoint_nonce = p2_nonce;
 let phase2_json = json_encode(phase2_payload);
 let phase2_scratch_path = write_scratch_file("phase2_checkpoint.json", phase2_json);
 
-// Persist Phase 2 checkpoint into run_dir/checkpoint.json immediately so StopCancelled recovers candidate findings!
+// Persist Phase 2 checkpoint into run_dir/checkpoint.json immediately so StopCancelled recovers candidate findings
+// AND Phase 3 reads a real absolute path inside run_dir (not workflow-private relative `scratch/...`)!
 let ckpt_schema = #{
     "type": "object",
     "properties": #{
@@ -620,9 +680,10 @@ let ckpt_schema = #{
     },
     "required": ["ok", "checkpoint_path"],
 };
-let p2_ckpt_prompt = "Persist the Phase 2 candidate findings checkpoint immediately for interrupt resilience (DO NOT modify original files):\n"
-    + "Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase \"Parallel Audit\" --input \"" + phase2_scratch_path + "\"`\n"
-    + "Return `ok` and `checkpoint_path`.";
+let p2_ckpt_prompt = "Persist the Phase 2 candidate findings checkpoint immediately for interrupt resilience (DO NOT modify original files; do NOT call `todo_write`):\n"
+    + "Run THIS SINGLE command:\n"
+    + "`\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase \"Parallel Audit\" --input \"" + phase2_scratch_path + "\" --nonce \"" + p2_nonce + "\"`\n"
+    + "Return `ok` and `checkpoint_path` from the JSON stdout.";
 let p2_ckpt_res = agent(
     p2_ckpt_prompt,
     #{
@@ -632,13 +693,15 @@ let p2_ckpt_res = agent(
         phase: "Parallel Audit",
     },
 );
-if p2_ckpt_res == () || p2_ckpt_res.success != true || p2_ckpt_res.output == () || p2_ckpt_res.output.ok != true {
+let p2_ckpt_path = inv_run_dir + "/checkpoint.json";
+let p2_ckpt_ok = p2_ckpt_res != () && p2_ckpt_res.success == true && p2_ckpt_res.output != () && p2_ckpt_res.output.ok == true;
+if !p2_ckpt_ok {
     ckpt_failed = true;
     partial_run = true;
-    all_limitations.push("Phase 2 候选发现检查点落盘失败，本次运行降级为阶段性草稿。");
-    log("warning: Phase 2 checkpoint persistence failed; downgrading to partial");
+    all_limitations.push("Phase 2 候选发现检查点落盘失败，已跳过 Phase 3 交叉复核并保留候选发现为阶段性草稿。");
+    log("warning: Phase 2 checkpoint persistence failed; downgrading to partial and skipping Phase 3");
 }
-log("parallel audit complete: " + all_findings.len().to_string() + " candidate finding(s); scratch=" + phase2_scratch_path);
+log("parallel audit complete: " + all_findings.len().to_string() + " candidate finding(s); checkpoint=" + p2_ckpt_path + " ok=" + p2_ckpt_ok.to_string());
 
 // =========================================================================
 // Phase 3: Adversarial Cross-Verification (High Caps >= 5 Lanes Combined)
@@ -689,29 +752,34 @@ let verified_schema = #{
     ],
 };
 
-// Pass candidate bundle by file path (avoid blowing context window on large bundles!)
+// Pass candidate bundle by REAL absolute path inside run_dir (persisted by audit-p2-checkpoint)
 let verify_prompt = "You are Phase 3 (Adversarial Verifier) of the SiSu /audit paper solidification workflow.\n"
-    + "Read the candidate bundle file at `" + phase2_scratch_path + "` (contains " + all_findings.len().to_string() + " candidate finding(s), " + all_coverage.len().to_string() + " coverage item(s), " + all_passed.len().to_string() + " passed control(s)) and independently verify EVERY candidate finding EXCLUSIVELY against the OS-enforced read-only mirror (`chmod a-w`) at `" + inv_mirror_dir + "` using `\"" + inv_python_bin + "\"` read-only. NEVER access or modify files inside the original directory `" + inv_root_dir + "` directly.\n\n"
+    + "Efficiency: Do NOT call `todo_write`. Prefer reading `extracted_text.json` (plain UTF-8 text) over raw `.pdf` binaries unless visually verifying a specific figure PNG under `figure_renders/` — EXCEPTION: if `extracted_text.json` marks `truncated: true` or `scan_summary.json` flags `is_image_only: true`, inspect the remaining pages/renders from `" + inv_mirror_dir + "` / `figure_renders/` before retracting any finding. Batch reads and run ONE Python verification script, aiming to finish in 3-4 turns.\n"
+    + "Read the candidate bundle file at `" + p2_ckpt_path + "` (contains " + all_findings.len().to_string() + " candidate finding(s), " + all_coverage.len().to_string() + " coverage item(s), " + all_passed.len().to_string() + " passed control(s)) and independently verify EVERY candidate finding EXCLUSIVELY against the OS-enforced read-only mirror (`chmod a-w`) at `" + inv_mirror_dir + "` using `\"" + inv_python_bin + "\"` read-only. NEVER access or modify files inside the original directory `" + inv_root_dir + "` directly.\n\n"
     + "Verification protocol:\n"
-    + "1. Account for EVERY candidate finding AND every deterministic hit in `scan_summary.json` / `lineage_report.json` / `figures_index.json` / `image_screening.json` (keep, merge duplicate, or retract with explicit filename + hit ID/type + concrete non-negated rationale in `retracted_notes`). NEVER silently drop valid findings, coverage items, or passed controls. For `IMG-xx` image-screening candidates, keep verdict as `需原始数据核实` unless independently confirmed against raw uncropped films (NEVER accuse fraud).\n"
+    + "1. Account for EVERY candidate finding AND every deterministic hit in `scan_summary.json` / `lineage_report.json` / `figures_index.json` / `image_screening.json` (keep, merge duplicate, or retract with explicit filename + hit ID/type + concrete non-negated rationale in `retracted_notes`). Retract noisy findings whose sole complaint is that an optional/unrelated file format (e.g., PPTX/DOCX/WB/Excel) is absent from a standalone document (move that scope note to `limitations` instead). NEVER silently drop valid findings, coverage items, or passed controls. For `IMG-xx` image-screening candidates, keep verdict as `需原始数据核实` unless independently confirmed against raw uncropped films (NEVER accuse fraud).\n"
     + "2. Assign clean sequential IDs (A-01.. for verified 确认错误/确认不一致; P-01.. for verified 需原始数据核实/无法核实) and set `verification_status: \"verified\"` on every verified item.\n"
-    + "3. Re-check high-risk findings directly against raw Excel cell ranges, headers, Methods formulas, and PDF text/legends inside `" + inv_mirror_dir + "`. RETRACT false positives caused by header shifts, legitimate shared controls, rounding, or valid alternative method formulas.\n"
+    + "3. Re-check high-risk findings directly against raw Excel cell ranges, headers, Methods formulas, and PDF text/legends (`extracted_text.json` / `" + inv_mirror_dir + "`). RETRACT false positives caused by header shifts, legitimate shared controls, rounding, or valid alternative method formulas.\n"
     + "4. Preserve exact mathematical formulas and raw values verbatim in `original_value` and `evidence`.\n"
     + "5. Set `audit_completed: true` when verification finishes, and write a concise objective Chinese `overall_conclusion` (no diff prose against prior versions).\n\n"
     + "OS-enforced read-only mirror directory: " + inv_mirror_dir + "\n"
     + "Manifest: " + inv_manifest_path + "\n"
+    + (if inv_extracted_text_path != "" { "Extracted plain text cache: " + inv_extracted_text_path + "\n" } else { "" })
     + "User notes: " + json_encode(inv_user_notes) + "\n"
-    + "Candidate bundle path: " + phase2_scratch_path;
+    + "Candidate bundle path: " + p2_ckpt_path;
 
-let verified_res = agent(
-    verify_prompt,
-    #{
-        label: "audit-verifier",
-        capability_mode: "execute",
-        output_schema: verified_schema,
-        phase: "Cross-Verify",
-    },
-);
+let verified_res = ();
+if p2_ckpt_ok {
+    verified_res = agent(
+        verify_prompt,
+        #{
+            label: "audit-verifier",
+            capability_mode: "execute",
+            output_schema: verified_schema,
+            phase: "Cross-Verify",
+        },
+    );
+}
 
 let final_bundle = #{
     run_id: inv_run_id,
@@ -727,7 +795,7 @@ let final_bundle = #{
     limitations: all_limitations,
 };
 
-if verified_res != () && verified_res.success == true && verified_res.output != () && type_of(verified_res.output.findings) == "array" {
+if p2_ckpt_ok && verified_res != () && verified_res.success == true && verified_res.output != () && type_of(verified_res.output.findings) == "array" {
     final_bundle = verified_res.output;
     final_bundle.run_id = inv_run_id;
     final_bundle.partial = partial_run;
@@ -738,16 +806,20 @@ if verified_res != () && verified_res.success == true && verified_res.output != 
     final_bundle.partial = true;
     final_bundle.unverified_fallback = true;
     final_bundle.audit_completed = false;
-    final_bundle.limitations.push("交叉复核阶段未完整返回，所有初筛发现保留在“待交叉复核候选项”中，不计入正式确认错误。");
+    let ver_err = if p2_ckpt_ok { extract_agent_error(verified_res) } else { "Phase 2 检查点未落盘" };
+    final_bundle.limitations.push("交叉复核阶段未完整返回，所有初筛发现保留在“待交叉复核候选项”中，不计入正式确认错误" + (if ver_err != "" { "（原因：" + ver_err + "）" } else { "" }) + "。");
 }
 
+let p3_nonce = fingerprint(inv_run_id + ":p3:" + json_encode(final_bundle));
+final_bundle.checkpoint_nonce = p3_nonce;
 let final_findings_json = json_encode(final_bundle);
 let verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
 
 // Always persist Phase 3 verified checkpoint immediately so interrupts after Cross-Verify recover verified findings!
-let p3_ckpt_prompt = "Persist the Phase 3 verified checkpoint immediately for interrupt resilience (DO NOT modify original files):\n"
-    + "Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Cross-Verify --input \"" + verified_scratch_path + "\"`\n"
-    + "Return `ok` and `checkpoint_path`.";
+let p3_ckpt_prompt = "Persist the Phase 3 verified checkpoint immediately for interrupt resilience (DO NOT modify original files; do NOT call `todo_write`):\n"
+    + "Run THIS SINGLE command:\n"
+    + "`\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Cross-Verify --input \"" + verified_scratch_path + "\" --nonce \"" + p3_nonce + "\"`\n"
+    + "Return `ok` and `checkpoint_path` from the JSON stdout.";
 let p3_ckpt_res = agent(
     p3_ckpt_prompt,
     #{
@@ -757,20 +829,24 @@ let p3_ckpt_res = agent(
         phase: "Cross-Verify",
     },
 );
-if p3_ckpt_res == () || p3_ckpt_res.success != true || p3_ckpt_res.output == () || p3_ckpt_res.output.ok != true {
+let p3_ckpt_path = inv_run_dir + "/checkpoint.json";
+let p3_ckpt_ok = p3_ckpt_res != () && p3_ckpt_res.success == true && p3_ckpt_res.output != () && p3_ckpt_res.output.ok == true;
+if !p3_ckpt_ok {
     ckpt_failed = true;
     partial_run = true;
     final_bundle.partial = true;
     final_bundle.audit_completed = false;
-    final_bundle.limitations.push("Phase 3 复核检查点落盘失败，已降级为阶段性草稿。");
+    final_bundle.limitations.push("Phase 3 复核检查点落盘失败，已降级为阶段性草稿" + (if interactive_rebuttal { "并跳过交互复核以避免带入未核实候选" } else { "" }) + "。");
+    p3_nonce = fingerprint(inv_run_id + ":p3err:" + json_encode(final_bundle));
+    final_bundle.checkpoint_nonce = p3_nonce;
     final_findings_json = json_encode(final_bundle);
     verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
 }
 
 // Interactive rebuttal flow (`--review` or `interactive: true`):
-// Export draft XLSX + CSV BEFORE pausing, then re-hash LIVE files, refresh manifest & active_lanes,
-// re-scan & recompute `partial_run` (fixes P0-5!), and re-verify!
-if interactive_rebuttal {
+// ONLY run when Phase 3 succeeded AND its verified checkpoint persisted cleanly (`p3_ckpt_ok && !unverified_fallback`),
+// preventing stale or unverified Phase 2 candidates from leaking into Phase 3b!
+if interactive_rebuttal && p3_ckpt_ok && final_bundle.unverified_fallback != true {
     let draft_prep_schema = #{
         "type": "object",
         "properties": #{
@@ -799,6 +875,8 @@ if interactive_rebuttal {
         final_bundle.partial = true;
         final_bundle.audit_completed = false;
         final_bundle.limitations.push("交互复核草稿导出失败，已停止正式发布并保留阶段性草稿。");
+        p3_nonce = fingerprint(inv_run_id + ":p3draft:" + json_encode(final_bundle));
+        final_bundle.checkpoint_nonce = p3_nonce;
         final_findings_json = json_encode(final_bundle);
         verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
     } else {
@@ -860,6 +938,8 @@ if interactive_rebuttal {
             final_bundle.partial = true;
             final_bundle.audit_completed = false;
             final_bundle.limitations.push("交互复核实时重算 SHA-256 或刷新基线失败，已阻止发布正式版。");
+            p3_nonce = fingerprint(inv_run_id + ":p3rehash:" + json_encode(final_bundle));
+            final_bundle.checkpoint_nonce = p3_nonce;
             final_findings_json = json_encode(final_bundle);
             verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
         } else {
@@ -876,12 +956,13 @@ if interactive_rebuttal {
 
             // Step 3b-2: targeted rebuttal re-verification against refreshed OS-enforced read-only mirror
             let rebuttal_prompt = "You are Phase 3b (Post-Rebuttal Verifier) of the SiSu /audit workflow.\n"
+                + "Do NOT call `todo_write`.\n"
                 + "Inspect `" + reb_ctx + "` (live SHA-256 file diff + author tracking annotations) and re-verify affected findings EXCLUSIVELY against the refreshed OS-enforced read-only mirror (`chmod a-w`) at `" + inv_mirror_dir + "` using `\"" + inv_python_bin + "\"` read-only. NEVER access or modify files inside the original directory `" + inv_root_dir + "` directly.\n"
-                + "IMPORTANT: Carry forward ALL unaffected findings from `" + verified_scratch_path + "` verbatim — NEVER silently drop unaffected findings!\n"
+                + "IMPORTANT: Carry forward ALL unaffected findings from `" + p3_ckpt_path + "` verbatim — NEVER silently drop unaffected findings!\n"
                 + "If an author claimed a file was updated but `file_diff.unchanged` proves it is still byte-identical, state that explicitly.\n"
                 + "Retract disproven findings cleanly into `retracted_notes` (citing exact filename + hit type), promote verified-clean items to `passed_controls`, set `audit_completed: true`, and return a CLEAN standalone `verified_schema` JSON.\n\n"
                 + "OS-enforced read-only mirror directory (refreshed): " + inv_mirror_dir + "\n"
-                + "Prior verified checkpoint path: " + verified_scratch_path + "\n"
+                + "Prior verified checkpoint path: " + p3_ckpt_path + "\n"
                 + "Manifest (author-refreshed if files changed): " + inv_manifest_path;
 
             let rebuttal_res = agent(
@@ -901,10 +982,12 @@ if interactive_rebuttal {
                     final_bundle.audit_completed = false;
                 }
                 final_bundle.unverified_fallback = false;
+                p3_nonce = fingerprint(inv_run_id + ":p3b:" + json_encode(final_bundle));
+                final_bundle.checkpoint_nonce = p3_nonce;
                 final_findings_json = json_encode(final_bundle);
                 verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
-                let p3b_ckpt_prompt = "Persist the Post-Rebuttal verified checkpoint bound to the refreshed manifest:\n"
-                    + "Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Post-Rebuttal --input \"" + verified_scratch_path + "\"`\n"
+                let p3b_ckpt_prompt = "Persist the Post-Rebuttal verified checkpoint bound to the refreshed manifest (do NOT call `todo_write`):\n"
+                    + "Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Post-Rebuttal --input \"" + verified_scratch_path + "\" --nonce \"" + p3_nonce + "\"`\n"
                     + "Return `ok` and `checkpoint_path`.";
                 let p3b_ckpt_res = agent(
                     p3b_ckpt_prompt,
@@ -920,6 +1003,8 @@ if interactive_rebuttal {
                     final_bundle.partial = true;
                     final_bundle.audit_completed = false;
                     final_bundle.limitations.push("作者回填复核检查点落盘失败，已阻止正式发布。");
+                    p3_nonce = fingerprint(inv_run_id + ":p3berr:" + json_encode(final_bundle));
+                    final_bundle.checkpoint_nonce = p3_nonce;
                     final_findings_json = json_encode(final_bundle);
                     verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
                 }
@@ -928,6 +1013,8 @@ if interactive_rebuttal {
                 final_bundle.partial = true;
                 final_bundle.audit_completed = false;
                 final_bundle.limitations.push("作者回填后的定向复核阶段未完整返回，已阻止发布正式版。");
+                p3_nonce = fingerprint(inv_run_id + ":p3bfail:" + json_encode(final_bundle));
+                final_bundle.checkpoint_nonce = p3_nonce;
                 final_findings_json = json_encode(final_bundle);
                 verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
             }
@@ -977,12 +1064,15 @@ let export_schema = #{
 let partial_flag = if final_bundle.partial { " --partial" } else { "" };
 let lock_token_flag = if inv_lock_token != "" { " --lock-token \"" + inv_lock_token + "\"" } else { "" };
 let export_prompt = "You are Phase 4 (Transactional Export & Integrity Unlock) of the SiSu /audit workflow.\n"
-    + "NEVER modify any original file in `" + inv_root_dir + "`. NEVER hand-rewrite or re-transcribe the findings JSON — pass the exact scratch file path directly to the deterministic CLI.\n\n"
-    + "Steps:\n"
-    + "1. Persist the authoritative checkpoint: `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Export --input \"" + verified_scratch_path + "\"`.\n"
-    + "2. Run deterministic transactional export: `\"" + inv_python_bin + "\" \"" + tool_script + "\" export-report --findings \"" + inv_run_dir + "/checkpoint.json\" --manifest \"" + inv_manifest_path + "\" --out-dir \"" + inv_out_dir + "\" --clean" + partial_flag + "`.\n"
-    + "3. ALWAYS run run-owned unlock & final integrity check (even if step 2 fails, so the directory lock is never leaked!): `\"" + inv_python_bin + "\" \"" + tool_script + "\" unlock --run-id \"" + inv_run_id + "\" --manifest \"" + inv_manifest_path + "\"" + lock_token_flag + "`.\n"
-    + "4. Read exact fields (`published`, `decision`, `integrity_ok`, `unlock_ok` = unlock exit 0 & `ok == true`, `docx_path`, `xlsx_path`, `csv_path`, `bundle_path`, `counts`, and the deterministic `summary_markdown`) from the JSON outputs and return `export_schema`. Use the deterministic `summary_markdown` returned by `export-report` verbatim; if `integrity_ok == false` or `unlock_ok == false`, report the failure prominently.\n";
+    + "NEVER modify any original file in `" + inv_root_dir + "`. NEVER hand-rewrite the findings JSON. Do NOT call `todo_write`.\n\n"
+    + "Run ALL 3 deterministic commands in ONE SINGLE shell call (ALWAYS run `unlock` even if `export-report` fails!):\n"
+    + "```bash\n"
+    + "\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Export --input \"" + verified_scratch_path + "\" --nonce \"" + p3_nonce + "\" && \\\n"
+    + "\"" + inv_python_bin + "\" \"" + tool_script + "\" export-report --findings \"" + inv_run_dir + "/checkpoint.json\" --manifest \"" + inv_manifest_path + "\" --out-dir \"" + inv_out_dir + "\" --clean" + partial_flag + "; EXP_RC=$?\n"
+    + "\"" + inv_python_bin + "\" \"" + tool_script + "\" unlock --run-id \"" + inv_run_id + "\" --manifest \"" + inv_manifest_path + "\"" + lock_token_flag + "; UNL_RC=$?\n"
+    + "echo \"EXP_RC=$EXP_RC UNL_RC=$UNL_RC\"\n"
+    + "```\n"
+    + "Read exact fields (`published`, `decision`, `integrity_ok`, `unlock_ok` = UNL_RC==0 & unlock `ok==true`, `docx_path`, `xlsx_path`, `csv_path`, `bundle_path`, `counts`, and verbatim `summary_markdown`) from the JSON outputs and return `export_schema`.\n";
 
 let export_res = agent(
     export_prompt,
@@ -1018,11 +1108,15 @@ if export_res == () || export_res.success != true || export_res.output == () {
         out_dir: inv_out_dir,
         scratch_findings: verified_scratch_path,
         unlock_ok: eu_ok,
-        report: if eu_ok {
-            "确定性报告导出失败，目录只读锁已自动安全释放。请检查日志或运行产物后重试。"
+        report: format_failure_report(
+            "Phase 4（确定性报告导出与完整性解锁）",
+            export_res,
+            "请检查下方报错详情后重试。"
+        ) + (if eu_ok {
+            "\n\n目录只读锁已自动安全释放。"
         } else {
-            "确定性报告导出失败。若目录仍处于锁定状态，请运行：\n`" + unlock_cmd_str + "`"
-        },
+            "\n\n目录可能仍处于锁定状态，重试前请先运行：\n`" + unlock_cmd_str + "`"
+        }),
     });
 }
 

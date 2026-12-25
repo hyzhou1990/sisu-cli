@@ -45,8 +45,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Suppress noisy upstream PyMuPDF SWIG deprecation warnings on Python 3.13+
+# Suppress noisy upstream PyMuPDF SWIG deprecation & fitz-alias warnings on Python 3.13+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", category=FutureWarning, module=r"^fitz")
 
 REQUIRED_IMPORTS = {
     "openpyxl": "openpyxl",
@@ -133,9 +134,12 @@ def _emit_progress(msg: str) -> None:
         pass
 
 
+def sisu_home_dir() -> Path:
+    return Path(os.environ.get("SISU_HOME") or os.environ.get("SISU_CLI_HOME") or str(Path.home() / ".sisu"))
+
+
 def sisu_tools_dir() -> Path:
-    sisu_home = Path(os.environ.get("SISU_HOME") or os.environ.get("SISU_CLI_HOME") or str(Path.home() / ".sisu"))
-    return sisu_home / "tools" / "paper_audit"
+    return sisu_home_dir() / "tools" / "paper_audit"
 
 
 def locks_dir() -> Path:
@@ -323,10 +327,12 @@ def iter_audit_files(root: Path) -> list[Path]:
     return files
 
 
-def _probe_python_imports(py_bin: str) -> dict[str, bool]:
-    """Run a clean import check inside target interpreter subprocess."""
+def _probe_python_imports(py_bin: str, *, timeout: int = 60) -> dict[str, bool]:
+    """Run a clean import check (>= Python 3.10) inside target interpreter subprocess."""
     code = (
         "import json, sys\n"
+        "if sys.version_info < (3, 10):\n"
+        "  sys.exit(1)\n"
         f"mods = {json.dumps(list(REQUIRED_IMPORTS.keys()))}\n"
         "out = {}\n"
         "for m in mods:\n"
@@ -338,13 +344,42 @@ def _probe_python_imports(py_bin: str) -> dict[str, bool]:
         "print(json.dumps(out))\n"
     )
     try:
-        proc = subprocess.run([py_bin, "-c", code], capture_output=True, text=True, timeout=20)
+        proc = subprocess.run([py_bin, "-c", code], capture_output=True, text=True, timeout=timeout)
         if proc.returncode == 0 and proc.stdout.strip():
             # Last line avoids import deprecation warnings printed on stdout/stderr
             return json.loads(proc.stdout.strip().splitlines()[-1])
     except Exception:
         pass
     return {m: False for m in REQUIRED_IMPORTS}
+
+
+def _discover_ready_system_python(exclude_bins: set[str]) -> tuple[str, dict[str, bool]] | None:
+    """Before bootstrapping a fresh 300MB venv, check common local Python 3 interpreters (conda/brew/PATH)."""
+    home = Path.home()
+    candidates = [
+        shutil.which("python3") or "",
+        str(home / "miniconda3" / "bin" / "python3"),
+        str(home / "anaconda3" / "bin" / "python3"),
+        str(home / "miniforge3" / "bin" / "python3"),
+        str(home / "mambaforge" / "bin" / "python3"),
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+    ]
+    seen: set[str] = {os.path.abspath(b) for b in exclude_bins if b}
+    for cand in candidates:
+        if not cand:
+            continue
+        p = Path(cand)
+        if not p.exists():
+            continue
+        ap = os.path.abspath(str(p))
+        if ap in seen:
+            continue
+        seen.add(ap)
+        avail = _probe_python_imports(str(p), timeout=15)
+        if all(avail.values()):
+            return str(p), avail
+    return None
 
 
 def cmd_ensure_env(args: argparse.Namespace) -> int:
@@ -401,6 +436,31 @@ def cmd_ensure_env(args: argparse.Namespace) -> int:
             )
         )
         return 1
+
+    # 2b. When no custom --venv-dir was forced, reuse any existing local Python (e.g. conda) that already has ALL deps!
+    if not args.venv_dir:
+        excl = {str(Path(sys.executable).resolve())}
+        if venv_python.exists():
+            try:
+                excl.add(str(venv_python.resolve()))
+            except Exception:
+                pass
+        ready_sys = _discover_ready_system_python(excl)
+        if ready_sys is not None:
+            sys_py, sys_avail = ready_sys
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "python": sys_py,
+                        "available": sys_avail,
+                        "bootstrapped": False,
+                        "source": "discovered_local_python",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
 
     # 3. Bootstrap managed venv with cross-process lock and FULL required package set
     bootstrap_lock = venv_dir.parent / ".venv_bootstrap.lock"
@@ -577,11 +637,19 @@ def _is_valid_lock_payload(lk: Any) -> bool:
 
 
 def _compute_active_lanes(entries: list[dict[str, Any]]) -> tuple[dict[str, int], list[str]]:
-    """Deterministically derive category_counts and active_lanes from file entries (fixes R5-04)."""
+    """Deterministically derive category_counts and active_lanes from file entries (fixes R5-04 & real single-PDF lane bloat!)."""
     by_category: dict[str, list[str]] = defaultdict(list)
     for e in entries:
         by_category[str(e.get("category") or "other")].append(str(e.get("rel_path") or ""))
-    active_lanes = ["lane_numeric_stats"]
+    has_tabular = bool(
+        by_category.get("source_data")
+        or by_category.get("raw_instrument")
+        or by_category.get("processed_data")
+        or any(str(e.get("ext") or "").lower() in (".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".pzfx") for e in entries)
+    )
+    active_lanes: list[str] = []
+    if has_tabular:
+        active_lanes.append("lane_numeric_stats")
     if by_category.get("raw_instrument") or by_category.get("processed_data"):
         active_lanes.append("lane_wetlab_lineage")
     if by_category.get("code"):
@@ -592,6 +660,8 @@ def _compute_active_lanes(entries: list[dict[str, Any]]) -> tuple[dict[str, int]
         active_lanes.append("lane_figures_wb")
     if by_category.get("reporting_summary") or by_category.get("supplementary_doc") or by_category.get("manuscript"):
         active_lanes.append("lane_claims_compliance")
+    if not active_lanes:
+        active_lanes.append("lane_numeric_stats")
     return {k: len(v) for k, v in sorted(by_category.items())}, active_lanes
 
 
@@ -2996,7 +3066,11 @@ def _scan_statcheck_and_grim(text: str, rel: str) -> tuple[list[dict[str, Any]],
     return st, gr
 
 
-def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _scan_documents(
+    entries: list[dict[str, Any]],
+    *,
+    text_out: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     docs_summary = []
     urls_found: list[dict[str, Any]] = []
     ole_limitations: list[dict[str, Any]] = []
@@ -3083,6 +3157,31 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
                         "status": "complete",
                     }
                 )
+                if text_out is not None:
+                    doc_budget = 200_000
+                    used_chars = 0
+                    out_pages: list[dict[str, Any]] = []
+                    doc_trunc = False
+                    for p_idx, p_txt in enumerate(pdf_texts, 1):
+                        if used_chars >= doc_budget:
+                            doc_trunc = True
+                            break
+                        rem = min(25_000, doc_budget - used_chars)
+                        if len(p_txt) > rem:
+                            doc_trunc = True
+                        chunk = p_txt[:rem]
+                        used_chars += len(chunk)
+                        out_pages.append({"page": p_idx, "text": chunk})
+                    text_out.append(
+                        {
+                            "file": rel,
+                            "type": "pdf",
+                            "page_count": pages,
+                            "total_chars": total_chars,
+                            "truncated": doc_trunc,
+                            "pages": out_pages,
+                        }
+                    )
             except Exception as exc:
                 read_errors.append(f"pdf read failed ({rel}): {exc}")
 
@@ -3135,6 +3234,18 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
                         "status": "complete",
                     }
                 )
+                if text_out is not None:
+                    doc_table_trunc = any(len(txt) > 20_000 for _, txt in table_entries)
+                    text_out.append(
+                        {
+                            "file": rel,
+                            "type": "docx",
+                            "total_chars": len(full_text),
+                            "truncated": len(full_para_text) > 200_000 or len(table_entries) > 200 or doc_table_trunc,
+                            "paragraphs_text": full_para_text[:200_000],
+                            "tables": [{"location": loc, "text": txt[:20_000]} for loc, txt in table_entries[:200]],
+                        }
+                    )
             except Exception as exc:
                 read_errors.append(f"docx read failed ({rel}): {exc}")
 
@@ -3162,6 +3273,38 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
                             "status": "complete",
                         }
                     )
+                    if text_out is not None:
+                        slide_texts: list[dict[str, Any]] = []
+                        used_s = 0
+                        s_trunc = False
+                        for sl_name in sorted(slides, key=lambda n: int(re.search(r"(\d+)", Path(n).stem).group(1))):
+                            if used_s >= 150_000:
+                                s_trunc = True
+                                break
+                            try:
+                                zinfo = zf.getinfo(sl_name)
+                                if zinfo.file_size > 5_000_000:
+                                    s_trunc = True
+                                    continue
+                                root_xml = ET.fromstring(zf.read(sl_name))
+                                sl_txt = "\n".join(t.text for t in root_xml.iter() if t.tag.endswith("}t") and t.text)
+                            except Exception:
+                                s_trunc = True
+                                sl_txt = ""
+                            rem = min(15_000, 150_000 - used_s)
+                            if len(sl_txt) > rem:
+                                s_trunc = True
+                            used_s += len(sl_txt[:rem])
+                            slide_texts.append({"slide": Path(sl_name).stem, "text": sl_txt[:rem]})
+                        text_out.append(
+                            {
+                                "file": rel,
+                                "type": "pptx",
+                                "slide_count": len(slides),
+                                "truncated": s_trunc,
+                                "slides": slide_texts,
+                            }
+                        )
             except Exception as exc:
                 read_errors.append(f"pptx read failed ({rel}): {exc}")
 
@@ -3436,7 +3579,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     entries = manifest["files"]
     _emit_progress(f"扫描 {len(entries)} 份文件（表格 / 文稿 / 代码）...")
     tabular = _scan_tabular_files(entries)
-    documents = _scan_documents(entries)
+    extracted_docs: list[dict[str, Any]] = []
+    documents = _scan_documents(entries, text_out=extracted_docs)
     code = _scan_code_files(entries)
 
     # Cross-check manuscript-reported log-rank P values against recomputed Mantel-Cox P values (strict unique figure pairing & precision-aware tolerance!)
@@ -3504,6 +3648,30 @@ def cmd_scan(args: argparse.Namespace) -> int:
     #   but do NOT set coverage_incomplete=True or block official export!
     all_read_errors = tabular["read_errors"] + documents["read_errors"] + code["read_errors"]
     all_coverage_warnings = list(tabular["coverage_warnings"])
+    for ed in extracted_docs:
+        if ed.get("truncated"):
+            all_coverage_warnings.append(
+                {
+                    "file": str(ed.get("file") or ""),
+                    "check": "extracted_text_truncated",
+                    "blocking": False,
+                    "reason": f"文稿文本缓存已按上限截断（{ed.get('file')}），泳道需从只读镜像补查剩余页面/表格",
+                }
+            )
+    for d_meta in documents.get("documents") or []:
+        if (
+            d_meta.get("type") == "pdf"
+            and d_meta.get("is_image_only")
+            and d_meta.get("category") in ("manuscript", "supplement")
+        ):
+            all_coverage_warnings.append(
+                {
+                    "file": str(d_meta.get("file") or ""),
+                    "check": "pdf_image_only",
+                    "blocking": False,
+                    "reason": f"文稿/补充材料 PDF 为纯图像/扫描件（{d_meta.get('file')}，提取字符数 {d_meta.get('text_chars', 0)}），需依赖渲染图视觉核查",
+                }
+            )
     if online_verification.get("enabled") and online_verification.get("errors"):
         all_coverage_warnings.append(
             {
@@ -3549,6 +3717,21 @@ def cmd_scan(args: argparse.Namespace) -> int:
     }
     scan_path = run_dir / "scan_summary.json"
     atomic_write_json(scan_path, summary)
+    extracted_text_path = ""
+    if extracted_docs:
+        ext_path = run_dir / "extracted_text.json"
+        atomic_write_json(
+            ext_path,
+            {
+                "schema_version": "3.2",
+                "run_id": manifest.get("run_id", ""),
+                "manifest_fingerprint": cur_mfp,
+                "generated_at": utcnow_iso(),
+                "document_count": len(extracted_docs),
+                "documents": extracted_docs,
+            },
+        )
+        extracted_text_path = str(ext_path)
     _update_run_state(run_dir, status="SCANNED", scan_summary_path=str(scan_path))
 
     print(
@@ -3556,6 +3739,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             {
                 "ok": True,
                 "scan_summary_path": str(scan_path),
+                "extracted_text_path": extracted_text_path,
                 "coverage_incomplete": coverage_incomplete,
                 "read_error_count": len(all_read_errors),
                 "coverage_warning_count": len(all_coverage_warnings),
@@ -4521,6 +4705,7 @@ def _write_rocrate_and_bagit(
             f"Bagging-Date: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
             f"External-Identifier: {bundle.get('run_id', '')}",
             f"Release-Tag: {release_tag}",
+            f"Audit-Scope: {'single-file' if manifest.get('single_file_mode') else 'directory'}",
             f"Audit-Decision: {bundle.get('decision', '')}",
             f"Manifest-Fingerprint: {bundle.get('manifest_fingerprint', '')}",
             f"Payload-Oxum: {total_payload_bytes}.{len(payload_files)}",
@@ -4717,8 +4902,11 @@ def cmd_verify_bag(args: argparse.Namespace) -> int:
     for ep in extra_payload:
         errors.append(f"unregistered payload file in data/: {ep}")
 
-    # 4. Strict bag-info.txt Payload-Oxum verification
+    # 4. Strict bag-info.txt Payload-Oxum & Audit-Scope verification
     bag_info_fp = rel_dir / "bag-info.txt"
+    audit_scope = "directory"
+    seen_audit_scope = False
+    seen_oxum = False
     if not bag_info_fp.is_file() or bag_info_fp.is_symlink():
         errors.append("missing bag-info.txt")
     else:
@@ -4726,8 +4914,21 @@ def cmd_verify_bag(args: argparse.Namespace) -> int:
             oxum_val = ""
             for ln in bag_info_fp.read_bytes().decode("utf-8").splitlines():
                 if ln.startswith("Payload-Oxum:"):
+                    if seen_oxum:
+                        errors.append("duplicate Payload-Oxum tag in bag-info.txt")
+                        continue
+                    seen_oxum = True
                     oxum_val = ln.split(":", 1)[1].strip()
-                    break
+                elif ln.startswith("Audit-Scope:"):
+                    if seen_audit_scope:
+                        errors.append("duplicate Audit-Scope tag in bag-info.txt")
+                        continue
+                    seen_audit_scope = True
+                    sc_val = ln.split(":", 1)[1].strip().lower()
+                    if sc_val in ("single-file", "directory"):
+                        audit_scope = sc_val
+                    else:
+                        errors.append(f"invalid Audit-Scope value in bag-info.txt: {sc_val!r}")
             expected_oxum = f"{actual_payload_bytes}.{len(actual_payload_files)}"
             if not oxum_val:
                 errors.append("bag-info.txt missing Payload-Oxum")
@@ -4799,21 +5000,44 @@ def cmd_verify_bag(args: argparse.Namespace) -> int:
     for rpath in src_map:
         if not rpath or "\x00" in rpath or rpath.startswith(("/", "\\")) or "\\" in rpath or re.match(r"^[A-Za-z]:", rpath) or any(seg in ("", ".", "..") for seg in rpath.split("/")):
             errors.append(f"invalid path in source-manifest-sha256.txt: {rpath!r}")
+    if audit_scope == "single-file" and len(src_map) != 1:
+        errors.append(f"Audit-Scope: single-file requires exactly 1 source entry, found {len(src_map)}")
     if getattr(args, "root", ""):
-        paper_root = Path(args.root).expanduser().resolve()
-        for rpath, exp_h in src_map.items():
-            fp, perr = _safe_bag_path(paper_root, rpath, require_data_prefix=False)
-            if perr or fp is None:
-                errors.append(f"original source file error ({rpath}): {perr}")
-            elif sha256_file(fp) != exp_h:
-                errors.append(f"original source file modified: {rpath}")
+        paper_root_raw = Path(args.root).expanduser()
+        if paper_root_raw.is_symlink():
+            errors.append(f"source root cannot be a symlink: {paper_root_raw}")
+        elif not paper_root_raw.exists():
+            errors.append(f"source root not found: {paper_root_raw}")
+        elif paper_root_raw.is_file():
+            # Single-file verification (e.g. `verify-bag --release-dir ... --root ~/Downloads/MERS.pdf`)
+            if audit_scope != "single-file":
+                errors.append(f"single-file --root provided but bag Audit-Scope is {audit_scope!r}")
+            elif len(src_map) != 1:
+                errors.append(f"single-file --root provided but source-manifest lists {len(src_map)} files")
             else:
-                checked_sources += 1
-        if paper_root.is_dir() and src_map:
-            live_sources = {str(p.relative_to(paper_root)).replace("\\", "/") for p in iter_audit_files(paper_root)}
-            extra_sources = sorted(live_sources - set(src_map.keys()))
-            for es in extra_sources[:10]:
-                errors.append(f"unregistered extra file in audited source directory: {es}")
+                (only_rpath, only_h), = src_map.items()
+                if paper_root_raw.name != Path(only_rpath).name:
+                    errors.append(f"single-file name mismatch: {paper_root_raw.name!r} != {Path(only_rpath).name!r}")
+                elif sha256_file(paper_root_raw) != only_h:
+                    errors.append(f"original source file modified: {only_rpath}")
+                else:
+                    checked_sources += 1
+        else:
+            paper_root = paper_root_raw.resolve()
+            for rpath, exp_h in src_map.items():
+                fp, perr = _safe_bag_path(paper_root, rpath, require_data_prefix=False)
+                if perr or fp is None:
+                    errors.append(f"original source file error ({rpath}): {perr}")
+                elif sha256_file(fp) != exp_h:
+                    errors.append(f"original source file modified: {rpath}")
+                else:
+                    checked_sources += 1
+            # Only flag extra sibling files in directory-mode audits (single-file audits inside ~/Downloads have unrelated siblings!)
+            if paper_root.is_dir() and src_map and not (audit_scope == "single-file" and len(src_map) == 1):
+                live_sources = {str(p.relative_to(paper_root)).replace("\\", "/") for p in iter_audit_files(paper_root)}
+                extra_sources = sorted(live_sources - set(src_map.keys()))
+                for es in extra_sources[:10]:
+                    errors.append(f"unregistered extra file in audited source directory: {es}")
 
     ok = len(errors) == 0
     print(
@@ -6133,6 +6357,81 @@ def _verify_run_ownership_fail_closed(
     return None
 
 
+def _resolve_checkpoint_input(input_arg: str, run_id: str, expected_nonce: str = "") -> tuple[Path | None, str]:
+    """Resolve `--input` for `save-checkpoint`.
+    Accepts direct file paths OR `xai-workflow` relative scratch paths (`scratch/<filename>`)
+    by locating `<sisu_home>/engine/sessions/*/*/workflows/wf_*/scratch/<filename>` matching
+    BOTH `run_id` and `checkpoint_nonce` (when provided), rejecting symlinks and path traversal.
+    """
+    raw = str(input_arg or "").strip()
+    if not raw or "\x00" in raw:
+        return None, f"Invalid empty checkpoint input path: {input_arg!r}"
+    norm = raw.replace("\\", "/")
+    if any(seg == ".." for seg in norm.split("/")):
+        return None, f"Forbidden path traversal in checkpoint input: {input_arg!r}"
+    is_wf_scratch = norm.startswith("scratch/") and "/" not in norm[len("scratch/") :] and norm[len("scratch/") :] not in ("", ".", "..")
+    direct = Path(raw).expanduser()
+    if direct.is_symlink():
+        return None, f"Checkpoint input cannot be a symlink: {input_arg!r}"
+    if direct.is_file():
+        if not (is_wf_scratch and expected_nonce):
+            return direct.resolve(), ""
+        # If caller passed a symbolic `scratch/<name>` with a nonce AND a stale CWD `scratch/<name>` exists,
+        # use the local file ONLY if its run_id + checkpoint_nonce match; otherwise search workflow scratch dirs!
+        try:
+            d_obj = json.loads(direct.read_text(encoding="utf-8"))
+            if (
+                isinstance(d_obj, dict)
+                and str(d_obj.get("run_id") or "").strip() == run_id
+                and str(d_obj.get("checkpoint_nonce") or "").strip() == expected_nonce
+            ):
+                return direct.resolve(), ""
+        except Exception:
+            pass
+
+    # Fallback ONLY for xai-workflow symbolic scratch paths: "scratch/<single_name>"
+    if is_wf_scratch:
+        import glob as _glob
+
+        fname = norm[len("scratch/") :]
+        sess_root = sisu_home_dir() / "engine" / "sessions"
+        if sess_root.is_dir() and not sess_root.is_symlink():
+            cands: list[tuple[float, Path]] = []
+            for p in sess_root.glob(f"*/*/workflows/wf_*/scratch/{_glob.escape(fname)}"):
+                # Reject symlinks on ANY component under sess_root
+                try:
+                    rel_parts = p.relative_to(sess_root).parts
+                except ValueError:
+                    continue
+                cur = sess_root
+                has_sym = False
+                for part in rel_parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        has_sym = True
+                        break
+                if has_sym or not p.is_file():
+                    continue
+                try:
+                    cands.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+            cands.sort(key=lambda x: x[0], reverse=True)
+            for _, cand in cands:
+                try:
+                    obj = json.loads(cand.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if str(obj.get("run_id") or "").strip() != run_id:
+                    continue
+                if expected_nonce and str(obj.get("checkpoint_nonce") or "").strip() != expected_nonce:
+                    continue
+                return cand.resolve(), ""
+    return None, f"Checkpoint input not found: {raw!r} (run_id={run_id!r})"
+
+
 def cmd_save_checkpoint(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).expanduser().resolve()
     mpath = run_dir / "manifest.json"
@@ -6157,10 +6456,25 @@ def cmd_save_checkpoint(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": own_err}, ensure_ascii=False))
         return 2
 
-    src = Path(args.input).expanduser().resolve()
+    expected_nonce = str(getattr(args, "nonce", "") or "").strip()
+    src, src_err = _resolve_checkpoint_input(args.input, args.run_id, expected_nonce)
+    if src is None:
+        print(json.dumps({"ok": False, "error": src_err}, ensure_ascii=False))
+        return 2
     data = json.loads(src.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         print(json.dumps({"ok": False, "error": "Checkpoint payload must be JSON object"}, ensure_ascii=False))
+        return 2
+    if expected_nonce and str(data.get("checkpoint_nonce") or "").strip() != expected_nonce:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Checkpoint nonce mismatch for run_id={args.run_id!r}",
+                },
+                ensure_ascii=False,
+            )
+        )
         return 2
 
     # Reject cross-run contamination (fixes R2-P0-04)
@@ -8699,9 +9013,10 @@ def cmd_unlock(args: argparse.Namespace) -> int:
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
-    """Unified Phase 1 command: inventory + scan + active-lane lineage/figures + recheck-diff in ONE deterministic call.
+    """Unified Phase 1 command: auto-env + inventory + scan + active-lane lineage/figures + recheck-diff in ONE call.
     Auto-releases the acquired lock if any step raises an unexpected error!
     """
+    import importlib
     import io as _io
     from contextlib import redirect_stdout
 
@@ -8716,6 +9031,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             data = {"ok": False, "raw": raw}
         return rc, data
 
+    # Validate CLI bounds BEFORE any env bootstrap or locking so invalid flags fail fast with rc=2!
     if int(getattr(args, "max_pages", 0)) < 0:
         print(json.dumps({"ok": False, "error": f"--max-pages 必须为 0（不限）或正整数，收到：{args.max_pages}"}, ensure_ascii=False))
         return 2
@@ -8723,6 +9039,42 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     if not (0.10 <= img_thr_pre <= 0.99):
         print(json.dumps({"ok": False, "error": f"--image-threshold 必须在 0.10 到 0.99 之间，收到：{img_thr_pre}"}, ensure_ascii=False))
         return 2
+
+    # Self-bootstrapping single-command Phase 1 (eliminates separate ensure-env LLM round-trip!):
+    # Always verify core dependencies; if any required module is missing and auto-env is enabled and not already re-exec'd,
+    # bootstrap/locate managed venv and re-run once.
+    missing_mods: list[str] = []
+    for mod in REQUIRED_IMPORTS:
+        try:
+            importlib.import_module(mod)
+        except Exception:
+            missing_mods.append(mod)
+    if missing_mods:
+        env_data: dict[str, Any] = {}
+        if not getattr(args, "no_auto_env", False) and os.environ.get("SISU_AUDIT_AUTO_ENV_DONE") != "1":
+            rc_env, env_data = _call_sub(cmd_ensure_env, argparse.Namespace(check_only=False, venv_dir=""))
+            py_target = str(env_data.get("python") or "")
+            # Compare unresolved absolute paths (NOT .resolve()!) because `python -m venv` creates a symlink
+            # to the base interpreter — .resolve() collapses both to the same binary and skips re-exec!
+            if rc_env == 0 and env_data.get("ok") and py_target and os.path.abspath(py_target) != os.path.abspath(sys.executable):
+                child_env = {**os.environ, "SISU_AUDIT_AUTO_ENV_DONE": "1"}
+                proc = subprocess.run([py_target, str(Path(__file__).resolve()), *sys.argv[1:]], env=child_env)
+                return proc.returncode
+        # Only hard-fail if CORE non-visual deps are STILL missing when no re-exec happened;
+        # if only cv2/PIL are missing (e.g. offline/mocked), continue so image_screening records skipped_missing_deps!
+        core_missing = [m for m in missing_mods if m not in ("cv2", "PIL")]
+        if core_missing:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": env_data.get("error") or f"缺少必需 Python 依赖：{', '.join(core_missing)}",
+                        "missing": core_missing,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 1
 
     inv_ns = argparse.Namespace(
         root=args.root,
@@ -8857,6 +9209,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "ok": rc_scan == 0,
+                    "python_bin": sys.executable,
                     "run_id": run_id,
                     "lock_token": lock_token,
                     "lock_path": str(lock_path) if lock_path else "",
@@ -8867,6 +9220,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                     "run_dir": str(run_dir),
                     "manifest_path": mpath,
                     "scan_summary_path": str(scan_data.get("scan_summary_path") or ""),
+                    "extracted_text_path": str(scan_data.get("extracted_text_path") or ""),
                     "lineage_report_path": lineage_path,
                     "figures_index_path": figures_path,
                     "image_screening_path": image_screening_path,
@@ -9003,6 +9357,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--image-threshold", type=float, default=0.48)
     p_pre.add_argument("--image-budget-secs", type=float, default=45.0)
     p_pre.add_argument("--online-verify", action="store_true", default=False)
+    p_pre.add_argument("--no-auto-env", action="store_true", default=False)
 
     p_inv = sub.add_parser("inventory")
     p_inv.add_argument("--root", required=True)
@@ -9057,6 +9412,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ckpt.add_argument("--run-id", required=True)
     p_ckpt.add_argument("--phase", required=True)
     p_ckpt.add_argument("--input", required=True)
+    p_ckpt.add_argument("--nonce", default="")
     p_ckpt.add_argument("--lock-dir", default="")
 
     p_ver = sub.add_parser("verify-integrity")
