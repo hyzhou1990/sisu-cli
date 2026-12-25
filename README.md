@@ -79,7 +79,8 @@ Inside the interactive SiSu TUI, run `/audit` to perform local, read-only paper 
 ```
 
 - **Read-only protection**: Creates a per-directory lock, OS read-only mirror (`chmod a-w`), SHA-256 baseline manifest, and post-staging integrity verification before publishing. Original manuscript and data files are never modified.
-- **Deliverables**: Outputs an A4 Word report (`论文数据固化核查报告.docx`), an Excel author-tracking workbook (`核查追踪表.xlsx` with dropdown status & guidance sheet), CSV checklist, and immutable solidification bundle under `<paper_folder>/_audit_output/`.
+- **Deterministic SOTA checks**: StatCheck (`t`/`F`/`χ²`/`r` across paragraphs & Word tables), GRIM/GRIMMER/SPRITE, survival domain + Mantel-Cox log-rank cross-check, flow cytometry `%` closure, qPCR `2^-ΔΔCt`, WB densitometry ratios, SD/SEM swaps, offline GEO/NCT/RRID/primer IUPAC/ICLAC cell-line watchlist, and intra-package high-pass residual WB image reuse pre-screening (`--image-screen on|off`, strictly labeled `需原始数据核实`). Optional `--online-verify` (OFF by default) checks public GEO/NCT accession existence only.
+- **Deliverables & Solidification Archive**: Outputs an A4 Word report (`论文数据固化核查报告.docx`, with embedded evidence crops), Excel author-tracking workbook (`核查追踪表.xlsx` with dropdown status & guidance sheet), CSV checklist, portable relative-path `solidification_bundle.json`, W3C **RO-Crate 1.2** (`ro-crate-metadata.json`), and **RFC 8493 BagIt** manifests (`manifest-sha256.txt` / `tagmanifest-sha256.txt`, verifiable cross-machine via `paper_audit.py verify-bag`) under `<paper_folder>/_audit_output/`.
 - **Interactive & recheck loop**: Fill author responses in `核查追踪表.xlsx` and re-run `/audit --recheck <dir>` to diff modified files and re-verify fixes.
 
 ## Publish

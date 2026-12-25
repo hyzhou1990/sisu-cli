@@ -24,7 +24,7 @@ let usage_help = "请提供待审核的本地论文目录或文件路径。\n\n"
     + "1. 标准一键审核：`/audit /Users/you/Desktop/paper_folder`\n"
     + "2. 交互复核模式（先出草稿清单，回填修改后重核出终稿）：`/audit --review /Users/you/Desktop/paper_folder`\n"
     + "3. 附口径说明或复查修改稿：`/audit --recheck /Users/you/Desktop/paper_folder 图2b采用单尾t检验`\n"
-    + "4. 可选参数：`--max-pages N`（默认 0 不限页数分批渲染，设 N>0 可限制渲染页数）、`--help`（显示本帮助）\n";
+    + "4. 可选参数：`--max-pages N`（默认 0 不限页数分批渲染）、`--image-screen on|off`（默认 on 开启包内图像复用预筛）、`--image-budget-secs N`（图像预筛耗时上限秒数，默认 45）、`--online-verify`（默认关闭；开启后仅向 NCBI/ClinicalTrials 查询公开登录号存在性）、`--help`\n";
 
 fn is_ascii_digits(s) {
     if type_of(s) != "string" || s == "" { return false; }
@@ -84,6 +84,9 @@ fn parse_audit_flags(s) {
     let recheck = false;
     let show_help = false;
     let max_pages = "";
+    let image_screen = "";
+    let image_budget_secs = "";
+    let online_verify = false;
     let parse_error = "";
     let parsing_flags = true;
     let i = 0;
@@ -106,6 +109,56 @@ fn parse_audit_flags(s) {
             }
             if t == "--recheck" {
                 recheck = true;
+                continue;
+            }
+            if t == "--online-verify" {
+                online_verify = true;
+                continue;
+            }
+            if t == "--image-screen" {
+                if i >= tokens.len() {
+                    parse_error = "参数 `--image-screen` 缺少取值（仅允许 `on` 或 `off`）。";
+                    break;
+                }
+                let val = trimmed(tokens[i]);
+                i += 1;
+                if val != "on" && val != "off" {
+                    parse_error = "参数 `--image-screen` 的值无效：`" + val + "`（仅允许 `on` 或 `off`）。";
+                    break;
+                }
+                image_screen = val;
+                continue;
+            }
+            if t.starts_with("--image-screen=") {
+                let val = t.sub_string(15);
+                if val != "on" && val != "off" {
+                    parse_error = "参数 `--image-screen` 的值无效：`" + val + "`（仅允许 `on` 或 `off`）。";
+                    break;
+                }
+                image_screen = val;
+                continue;
+            }
+            if t == "--image-budget-secs" {
+                if i >= tokens.len() {
+                    parse_error = "参数 `--image-budget-secs` 缺少非负整数秒数。";
+                    break;
+                }
+                let val = trimmed(tokens[i]);
+                i += 1;
+                if !is_ascii_digits(val) {
+                    parse_error = "参数 `--image-budget-secs` 的值无效：`" + val + "`（必须是 0 或正整数）。";
+                    break;
+                }
+                image_budget_secs = val;
+                continue;
+            }
+            if t.starts_with("--image-budget-secs=") {
+                let val = t.sub_string(20);
+                if !is_ascii_digits(val) {
+                    parse_error = "参数 `--image-budget-secs` 的值无效：`" + val + "`（必须是 0 或正整数）。";
+                    break;
+                }
+                image_budget_secs = val;
                 continue;
             }
             if t == "--max-pages" {
@@ -154,6 +207,9 @@ fn parse_audit_flags(s) {
         recheck: recheck,
         show_help: show_help,
         max_pages: max_pages,
+        image_screen: image_screen,
+        image_budget_secs: image_budget_secs,
+        online_verify: online_verify,
         parse_error: parse_error,
         clean_target: clean_target,
     }
@@ -205,6 +261,10 @@ if args.interactive != () && args.interactive == true {
 }
 let is_recheck_mode = parsed_flags.recheck;
 let max_pages_arg = if parsed_flags.max_pages != "" { " --max-pages " + parsed_flags.max_pages } else { "" };
+let image_screen_arg = if parsed_flags.image_screen != "" { " --image-screen " + parsed_flags.image_screen } else { "" };
+let image_budget_arg = if parsed_flags.image_budget_secs != "" { " --image-budget-secs " + parsed_flags.image_budget_secs } else { "" };
+let online_verify_arg = if parsed_flags.online_verify { " --online-verify" } else { "" };
+let preflight_extra_args = max_pages_arg + image_screen_arg + image_budget_arg + online_verify_arg;
 
 let tool_script = "${SISU_HOME:-${SISU_CLI_HOME:-$HOME/.sisu}}/tools/paper_audit/paper_audit.py";
 
@@ -226,6 +286,7 @@ let inventory_schema = #{
         "scan_summary_path": #{ "type": "string" },
         "lineage_report_path": #{ "type": "string" },
         "figures_index_path": #{ "type": "string" },
+        "image_screening_path": #{ "type": "string" },
         "recheck_context_path": #{ "type": "string" },
         "recheck_warning": #{ "type": "string" },
         "python_bin": #{ "type": "string" },
@@ -265,11 +326,11 @@ let inv_prompt = "You are Phase 1 (Preflight, Inventory & Deterministic Scan) of
     + "NEVER modify, rename, or delete any original file in the paper directory. Always quote file paths and interpreter paths.\n\n"
     + "Execute these deterministic commands via terminal:\n"
     + "1. Run `python3 \"" + tool_script + "\" ensure-env` and capture the returned `python` executable (`$PY`). If `ok != true`, stop and report the error cleanly in Chinese. NEVER run bare system `pip install`.\n"
-    + "2. Run the unified preflight command: `\"$PY\" \"" + tool_script + "\" preflight --root \"<resolved_target_path>\" --note \"<user_notes>\"" + max_pages_arg + "` (pass `--session-id \"$SISU_SESSION_ID\"` if set).\n"
+    + "2. Run the unified preflight command: `\"$PY\" \"" + tool_script + "\" preflight --root \"<resolved_target_path>\" --note \"<user_notes>\"" + preflight_extra_args + "` (pass `--session-id \"$SISU_SESSION_ID\"` if set).\n"
     + "   - This single command atomically acquires the per-directory lock, builds an OS-enforced read-only mirror (`readonly_mirror_dir`, `chmod a-w`), computes SHA-256 manifest, runs `scan`, runs `lineage` & `figures` (chunked batch rendering, unlimited by default unless `--max-pages N` is passed) for active lanes, and runs `recheck-diff` if a prior bundle exists.\n"
     + "   - If preflight returns exit code 3 (active lock), report the exact copyable `unlock` command from its JSON error and stop.\n"
     + "   - If preflight fails after acquiring a lock, it auto-releases its lock.\n"
-    + "3. Return the structured JSON with exact paths (`readonly_mirror_dir`, `lineage_report_path`, `figures_index_path`, `recheck_context_path`, `recheck_warning` as empty strings if not generated) and `coverage_incomplete` directly from preflight JSON.\n\n"
+    + "3. Return the structured JSON with exact paths (`readonly_mirror_dir`, `lineage_report_path`, `figures_index_path`, `image_screening_path`, `recheck_context_path`, `recheck_warning` as empty strings if not generated) and `coverage_incomplete` directly from preflight JSON.\n\n"
     + "<user-audit-request-json>\n" + json_encode(parsed_flags.clean_target) + "\n</user-audit-request-json>";
 
 let inv_res = agent(
@@ -307,6 +368,7 @@ let inv_manifest_path = if type_of(inv.manifest_path) == "string" && inv.manifes
 let inv_scan_path = if type_of(inv.scan_summary_path) == "string" && inv.scan_summary_path != "" { inv.scan_summary_path } else { inv_run_dir + "/scan_summary.json" };
 let inv_lineage_path = if type_of(inv.lineage_report_path) == "string" { inv.lineage_report_path } else { "" };
 let inv_figures_path = if type_of(inv.figures_index_path) == "string" { inv.figures_index_path } else { "" };
+let inv_image_screen_path = if type_of(inv.image_screening_path) == "string" { inv.image_screening_path } else { "" };
 let inv_recheck_path = if type_of(inv.recheck_context_path) == "string" { inv.recheck_context_path } else { "" };
 let inv_recheck_warning = if type_of(inv.recheck_warning) == "string" { inv.recheck_warning } else { "" };
 let inv_python_bin = if type_of(inv.python_bin) == "string" && inv.python_bin != "" { inv.python_bin } else { "python3" };
@@ -423,6 +485,7 @@ let common_rules = "Strict rules:\n"
     + "- Deterministic scan summary: " + inv_scan_path + "\n"
     + (if inv_lineage_path != "" { "- 3-tier lineage report: " + inv_lineage_path + "\n" } else { "" })
     + (if inv_figures_path != "" { "- Figures/WB deterministic index & PNG renders: " + inv_figures_path + "\n" } else { "" })
+    + (if inv_image_screen_path != "" { "- Intra-package image reuse pre-screening report (advisory only): " + inv_image_screen_path + "\n" } else { "" })
     + (if inv_recheck_path != "" { "- Prior run & live SHA-256 recheck context: " + inv_recheck_path + (if is_recheck_mode { " (RECHECK MODE: prioritize changed files & author responses!)" } else { "" }) + "\n" } else { "" })
     + (if inv_recheck_warning != "" { "- Recheck tracking sheet warning: " + inv_recheck_warning + "\n" } else { "" });
 
@@ -449,8 +512,8 @@ for lane_name in active_lanes {
     } else if lane_name == "lane_figures_wb" {
         focus_prompt = "You are Lane D (Figures & Unprocessed Western Blots).\n"
             + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-wetlab/SKILL.md`.\n"
-            + "Inspect `figures_index.json` (including `vector_dot_count_advisory`, `pptx_pdf_n_mismatches`, `docx_pdf_n_mismatches`), rendered PNGs under `figure_renders/`, and unprocessed WB PDFs.\n"
-            + "Focus on: printed P values and axis labels/units vs Source Data, visible scatter point counts vs n (advisory clue, never declare error without checking overlap), panel-level legend mismatches across PDF/PPTX/DOCX, WB blot coverage & loading controls, and flagging Prism OLE / unrendered pages as 无法核实.\n";
+            + "Inspect `figures_index.json` (including `vector_dot_count_advisory`, `pptx_pdf_n_mismatches`, `docx_pdf_n_mismatches`), `image_screening.json` (if present, including every `IMG-xx` candidate and its evidence PNG crop), rendered PNGs under `figure_renders/`, and unprocessed WB PDFs.\n"
+            + "Focus on: printed P values and axis labels/units vs Source Data, visible scatter point counts vs n (advisory clue, never declare error without checking overlap), panel-level legend mismatches across PDF/PPTX/DOCX, WB blot coverage & loading controls, visual inspection of every `IMG-xx` reuse candidate (MUST keep verdict as `需原始数据核实` unless corroborated by independent raw-blot proof; NEVER accuse fraud), and flagging Prism OLE / unrendered pages as 无法核实.\n";
     } else {
         focus_prompt = "You are Lane E (Claims, Sample Flow & Compliance Cross-Check).\n"
             + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-compliance/SKILL.md`.\n"
@@ -630,7 +693,7 @@ let verified_schema = #{
 let verify_prompt = "You are Phase 3 (Adversarial Verifier) of the SiSu /audit paper solidification workflow.\n"
     + "Read the candidate bundle file at `" + phase2_scratch_path + "` (contains " + all_findings.len().to_string() + " candidate finding(s), " + all_coverage.len().to_string() + " coverage item(s), " + all_passed.len().to_string() + " passed control(s)) and independently verify EVERY candidate finding EXCLUSIVELY against the OS-enforced read-only mirror (`chmod a-w`) at `" + inv_mirror_dir + "` using `\"" + inv_python_bin + "\"` read-only. NEVER access or modify files inside the original directory `" + inv_root_dir + "` directly.\n\n"
     + "Verification protocol:\n"
-    + "1. Account for EVERY candidate finding AND every deterministic hit in `scan_summary.json` / `lineage_report.json` / `figures_index.json` (keep, merge duplicate, or retract with explicit filename + hit type + reason in `retracted_notes`). NEVER silently drop valid findings, coverage items, or passed controls.\n"
+    + "1. Account for EVERY candidate finding AND every deterministic hit in `scan_summary.json` / `lineage_report.json` / `figures_index.json` / `image_screening.json` (keep, merge duplicate, or retract with explicit filename + hit ID/type + concrete non-negated rationale in `retracted_notes`). NEVER silently drop valid findings, coverage items, or passed controls. For `IMG-xx` image-screening candidates, keep verdict as `需原始数据核实` unless independently confirmed against raw uncropped films (NEVER accuse fraud).\n"
     + "2. Assign clean sequential IDs (A-01.. for verified 确认错误/确认不一致; P-01.. for verified 需原始数据核实/无法核实) and set `verification_status: \"verified\"` on every verified item.\n"
     + "3. Re-check high-risk findings directly against raw Excel cell ranges, headers, Methods formulas, and PDF text/legends inside `" + inv_mirror_dir + "`. RETRACT false positives caused by header shifts, legitimate shared controls, rounding, or valid alternative method formulas.\n"
     + "4. Preserve exact mathematical formulas and raw values verbatim in `original_value` and `evidence`.\n"
@@ -779,7 +842,7 @@ if interactive_rebuttal {
         };
         let rehash_prompt = "Run live recheck-diff after author review, refresh the manifest baseline if files changed, and re-run deterministic scans:\n"
             + "1. Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" recheck-diff --manifest \"" + inv_manifest_path + "\" --prev-bundle \"" + draft_bundle + "\" --csv \"" + draft_xlsx + "\" --csv2 \"" + draft_csv + "\" --out \"" + inv_run_dir + "\"`.\n"
-            + "2. If `modified_count > 0` (or added/removed files exist), run `\"" + inv_python_bin + "\" \"" + tool_script + "\" refresh-manifest --manifest \"" + inv_manifest_path + "\"` (which preserves `manifest_initial.json`, updates `manifest.json`, and recomputes `active_lanes`), then re-run `scan`, plus `lineage` / `figures" + max_pages_arg + "` for every lane in the refreshed `active_lanes`.\n"
+            + "2. If `modified_count > 0` (or added/removed files exist), run `\"" + inv_python_bin + "\" \"" + tool_script + "\" refresh-manifest --manifest \"" + inv_manifest_path + "\"` (which preserves `manifest_initial.json`, updates `manifest.json`, and recomputes `active_lanes`), then re-run `scan" + online_verify_arg + "`, plus `lineage` / `figures" + max_pages_arg + image_screen_arg + "` for every lane in the refreshed `active_lanes`.\n"
             + "3. Set `refreshed_coverage_incomplete` to true ONLY if any active deterministic artifact (`scan_summary.json`, `lineage_report.json`, `figures_index.json`) currently reports `coverage_incomplete == true`.\n"
             + "4. Return `ok`, `recheck_context_path`, `modified_count`, `author_response_count`, `manifest_refreshed`, `refreshed_coverage_incomplete`.";
         let rehash_res = agent(
