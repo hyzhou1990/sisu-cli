@@ -18,8 +18,8 @@ Apply this skill when the local paper directory contains FlowJo exports, plate-r
    - Always check whether derived columns are **hardcoded (0 formulas)**; if hardcoded, recompute every derived column from raw columns.
 2. **Assay-specific formulas (confirm against manuscript Methods BEFORE flagging errors)**:
    - **Cytotoxicity / specific lysis**: Confirm how `maximum` and `spontaneous` controls are defined per peptide/concentration row (e.g., `% specific lysis = 100 × (maximum − test) / maximum` using that row's own Target-only mean) before declaring any mismatch.
-   - **qPCR**: Verify $\Delta C_t$, $\Delta\Delta C_t$, and $2^{-\Delta\Delta C_t}$ anchor group (= 1.0) and housekeeping gene consistency.
-   - **Ratio panels (e.g., Bcl-XL/Bim, TMRE/MTG)**: Verify numerator/denominator replicate pairing (watch for crossed pairing replicate 1 ÷ replicate 6) and constant scaling offsets.
+   - **qPCR**: Verify $\Delta C_t$, $\Delta\Delta C_t$, and $2^{-\Delta\Delta C_t}$ anchor group (= 1.0), inverted exponent sign ($2^{+\Delta\Delta C_t}$ vs $2^{-\Delta\Delta C_t}$), and housekeeping gene consistency (check `qpcr_ddct_errors` in `scan_summary.json`).
+   - **Ratio panels (e.g., Target/Actin, Bcl-XL/Bim, TMRE/MTG)**: Verify numerator/denominator replicate pairing (watch for crossed pairing replicate 1 ÷ replicate 6), control normalization, and `wb_ratio_errors` / `sd_sem_errors` / `percent_closure_errors` / `survival_domain_errors` in `scan_summary.json`.
 3. **Flow cytometry (strict denominator preconditions)**:
    - **Parent vs child gate constraint**: ONLY flag `child% > parent%` as `确认错误` when both percentages are verified to share the **exact same denominator** (e.g., both `% of CD8+ T cells`). A sub-gate expressed as `% of parent` can legitimately exceed the parent's `% of total` — if denominators are ambiguous, classify as `需原始数据核实`.
    - Mutually exclusive subset sums near 100% apply ONLY when gating definitions confirm mutual exclusivity and shared parent gate.

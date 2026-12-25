@@ -3003,6 +3003,253 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         self.assertEqual(json.loads(r_rec.stdout)["author_response_count"], 1)
         self.assertEqual(self._run_tool("unlock", "--run-id", "cr1-xl", "--manifest", pf_xl["manifest_path"], "--lock-token", pf_xl["lock_token"]).returncode, 0)
 
+    def test_pr2_sota_detectors_and_zero_fp(self):
+        """PR 2 regression tests:
+        - Seeded biomedical package with ALL 17 non-image SOTA faults: deterministic layer hits 17/17
+          (Word table StatCheck, body StatCheck, GRIM, GRIMMER, SPRITE, log-rank P mismatch,
+           survival Event=2 & Day=-4, flow % closure 121.4%, qPCR 2^-ddCt inverted sign,
+           WB Target/Actin ratio mismatch, SD=SEM swap, GEO/NCT/RRID format errors, primer non-IUPAC, BGC-803)
+        - Unaddressed PR 2 deterministic hits strictly block GO (force FIX)
+        - Equivalent clean biomedical package (incl. continuous biomarkers, normalized WB ratio, non-mutually-exclusive flow markers, '10 KB DNA ladder') -> 0 FPs & GO!
+        """
+        import docx
+        import numpy as np
+        import openpyxl
+
+        def _build_pkg(root: Path, bad: bool) -> None:
+            (root / "source_data").mkdir(parents=True)
+            rng = np.random.default_rng(7)
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Fig1b_survival"
+            ws.append(["Mouse", "Group", "Day", "Event"])
+            for i in range(10):
+                ws.append([f"C{i+1}", "Ctrl", 18 + 2 * i, 1])
+            for i in range(10):
+                ws.append([f"T{i+1}", "Drug", 26 + 3 * i, 1 if i < 6 else 0])
+            if bad:
+                ws["D5"] = 2
+                ws["C8"] = -4
+
+            ws = wb.create_sheet("Fig2a_flow")
+            ws.append(["Mouse", "Naive %", "Effector %", "Central memory %", "TEMRA %"])
+            for i in range(6):
+                v = [round(float(x), 2) for x in rng.dirichlet([4, 6, 3, 2]) * 100]
+                if bad and i == 3:
+                    v[1] = round(v[1] + 21.4, 2)
+                ws.append([f"M{i+1}", *v])
+
+            # Non-mutually-exclusive marker panel (should NEVER trigger % closure FP!)
+            ws = wb.create_sheet("Fig2b_markers")
+            ws.append(["Mouse", "PD1+ %", "TIM3+ %", "LAG3+ %"])
+            for i in range(6):
+                ws.append([f"M{i+1}", 42.1 + i, 35.0 + i, 28.5 + i])
+
+            ws = wb.create_sheet("Fig3a_qPCR")
+            ws.append(["Sample", "Ct_target", "Ct_GAPDH", "dCt", "ddCt", "2^-ddCt"])
+            base = None
+            for i in range(6):
+                t = round(24 + float(rng.normal(0, 0.3)) - (i > 2) * 1.9, 2)
+                g = round(17 + float(rng.normal(0, 0.15)), 2)
+                d = round(t - g, 2)
+                base = d if base is None else base
+                dd = round(d - base, 2)
+                fc = round(2.0 ** (-dd), 3)
+                if bad and i == 4:
+                    fc = round(2.0 ** dd, 3)
+                ws.append([f"S{i+1}", t, g, d, dd, fc])
+
+            ws = wb.create_sheet("Fig4b_WB")
+            ws.append(["Lane", "Target_gray", "Actin_gray", "Target/Actin"])
+            for i in range(6):
+                a = round(float(rng.uniform(9000, 30000)), 1)
+                b = round(float(rng.uniform(20000, 26000)), 1)
+                q = round(a / b, 3)
+                if bad and i == 5:
+                    q = round(q * 1.6, 3)
+                ws.append([f"L{i+1}", a, b, q])
+
+            ws = wb.create_sheet("Fig5_summary")
+            ws.append(["Group", "r1", "r2", "r3", "r4", "r5", "Mean", "SD", "SEM"])
+            for i, m in enumerate((10, 14, 19)):
+                v = [round(float(x), 2) for x in rng.normal(m, 2, 5)]
+                sd = float(np.std(v, ddof=1))
+                s2, s3 = round(sd, 2), round(sd / (5 ** 0.5), 2)
+                if bad and i == 1:
+                    s2 = s3  # SD=SEM swap!
+                ws.append([f"G{i+1}", *v, round(float(np.mean(v)), 2), s2, s3])
+            wb.save(root / "source_data" / "Source Data.xlsx")
+
+            d = docx.Document()
+            for txt in [
+                "Methods. RNA-seq deposited in GEO " + ("GSE12345X67" if bad else "GSE123456") + ". Trial: " + ("NCT0123456" if bad else "NCT01234567") + ".",
+                "Anti-CD8 (RRID:" + ("AB_31261O" if bad else "AB_312610") + "). Cells: " + ("BGC-803" if bad else "A549") + ". DNA ladder: 10 KB marker.",
+                "GAPDH primer 5'-" + ("GAAGGTGAAGGTCGGXGTC" if bad else "GAAGGTGAAGGTCGGAGTC") + "-3'.",
+                "Tumour burden differed, t(18) = 2.10, P = " + ("0.004" if bad else "0.050") + ".",
+                "Clinical score (integer 0-10 scale) was mean " + ("3.47" if bad else "3.50") + " (n = 10).",
+                "Pain used an integer Likert scale: 3.40 ± " + ("1.05" if bad else "1.07") + " (n = 10).",
+                "Satisfaction used an integer 1-5 scale: 4.80 ± " + ("1.40" if bad else "0.42") + " (n = 10).",
+                "Serum IL-6 concentration was 3.40 ± 1.05 pg/mL (n = 10).",  # continuous -> MUST NOT trigger GRIMMER!
+                "Fig. 1b. Kaplan-Meier survival, n = 10 per group, log-rank P = " + ("0.51" if bad else "0.0021") + ".",
+            ]:
+                d.add_paragraph(txt)
+            tb = d.add_table(rows=2, cols=2)
+            tb.cell(0, 0).text = "Metric"
+            tb.cell(0, 1).text = "Stats"
+            tb.cell(1, 0).text = "Body weight"
+            tb.cell(1, 1).text = "t(18) = 2.10, P = " + ("0.004" if bad else "0.050")
+            d.save(root / "Manuscript.docx")
+
+        d_bad = self.base / "pr2_bad"
+        d_clean = self.base / "pr2_clean"
+        _build_pkg(d_bad, True)
+        _build_pkg(d_clean, False)
+
+        # 1. Seeded bad package: ALL 17 non-image faults MUST be detected!
+        pf_b = json.loads(self._run_tool("preflight", "--root", str(d_bad), "--run-id", "pr2-bad").stdout)
+        h_b = pf_b["scan_highlights"]
+        self.assertEqual(h_b["survival_domain_errors"], 2)
+        self.assertEqual(h_b["percent_closure_errors"], 1)
+        self.assertEqual(h_b["qpcr_ddct_errors"], 1)
+        self.assertEqual(h_b["wb_ratio_errors"], 1)
+        self.assertEqual(h_b["sd_sem_errors"], 1)
+        self.assertEqual(h_b["statcheck_inconsistencies"], 2)  # body + Word table!
+        self.assertEqual(h_b["grim_inconsistencies"], 1)
+        self.assertEqual(h_b["grimmer_inconsistencies"], 1)
+        self.assertEqual(h_b["sprite_inconsistencies"], 1)
+        self.assertEqual(h_b["logrank_p_mismatches"], 1)
+        self.assertEqual(h_b["accession_format_errors"], 3)
+        self.assertEqual(h_b["primer_iupac_errors"], 1)
+        self.assertEqual(h_b["cell_line_watchlist_hits"], 1)
+        # Verify SD=SEM swap diagnosis specifically!
+        sc_b = json.loads(Path(pf_b["scan_summary_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(sc_b["tabular"]["sd_sem_errors"][0]["kind"], "sd_sem_swap")
+        self.assertTrue(sc_b["tabular"]["qpcr_ddct_errors"][0]["inverted_sign"])
+        self.assertTrue(any("Table 1" in str(x.get("location") or "") for x in sc_b["documents"]["statcheck_inconsistencies"]))
+
+        # Unaddressed PR 2 hits MUST block GO (force FIX)!
+        f_empty = self.base / "pr2_empty_bad.json"
+        f_empty.write_text(json.dumps({
+            "run_id": "pr2-bad", "manifest_fingerprint": pf_b["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "coverage": [
+                {"item": "Manuscript", "source_files": "Manuscript.docx", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "Source Data", "source_files": "source_data/Source Data.xlsx", "status": "已核查，未发现明确错误", "note": "ok"},
+            ],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_b = json.loads(self._run_tool("export-report", "--findings", str(f_empty), "--manifest", pf_b["manifest_path"], "--out-dir", pf_b["out_dir"], "--clean").stdout)
+        self.assertEqual(o_b["decision"], "FIX")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr2-bad", "--manifest", pf_b["manifest_path"], "--lock-token", pf_b["lock_token"]).returncode, 0)
+
+        # 2. Clean package: ZERO false positives across all PR 2 detectors -> GO!
+        pf_c = json.loads(self._run_tool("preflight", "--root", str(d_clean), "--run-id", "pr2-clean").stdout)
+        h_c = pf_c["scan_highlights"]
+        for k in (
+            "survival_domain_errors", "percent_closure_errors", "qpcr_ddct_errors", "wb_ratio_errors", "sd_sem_errors",
+            "statcheck_inconsistencies", "grim_inconsistencies", "grimmer_inconsistencies", "sprite_inconsistencies",
+            "logrank_p_mismatches", "accession_format_errors", "primer_iupac_errors", "cell_line_watchlist_hits",
+        ):
+            self.assertEqual(h_c[k], 0, f"Clean package had false positive in {k}: {h_c}")
+        f_clean = self.base / "pr2_clean.json"
+        f_clean.write_text(json.dumps({
+            "run_id": "pr2-clean", "manifest_fingerprint": pf_c["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "coverage": [
+                {"item": "Manuscript", "source_files": "Manuscript.docx", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "Source Data", "source_files": "source_data/Source Data.xlsx", "status": "已核查，未发现明确错误", "note": "ok"},
+            ],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_c = json.loads(self._run_tool("export-report", "--findings", str(f_clean), "--manifest", pf_c["manifest_path"], "--out-dir", pf_c["out_dir"], "--clean").stdout)
+        self.assertEqual(o_c["decision"], "GO", f"Clean PR2 package should get GO: {o_c}")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr2-clean", "--manifest", pf_c["manifest_path"], "--lock-token", pf_c["lock_token"]).returncode, 0)
+
+    def test_pr2_round2_codex_hardening(self):
+        """Regression tests for ALL Codex gpt-6.3-astra Round-2 findings (3 P0, 11 P1, 5 P2)."""
+        import docx
+        import openpyxl
+
+        # 1. GRIMMER n=2 exactness & 4-dec SD precision (no 1.154 truncation) & non-integer exclusion
+        self.assertFalse(pa._grimmer_possible(3.00, 2.00, 2), "n=2 mean=3, sd=2.00 is impossible for integers!")
+        self.assertTrue(pa._grimmer_possible(1.67, 1.1547, 3, dm=2, ds=4))
+        _, _, gmr_4d, _ = pa._scan_statcheck_grim_grimmer_sprite("Integer score: 1.67 ± 1.1547 (n = 3).", "m.docx")
+        self.assertEqual(len(gmr_4d), 0, f"Valid 4-dec SD [1,1,3] must not trigger GRIMMER: {gmr_4d}")
+        _, _, gmr_nonint, _ = pa._scan_statcheck_grim_grimmer_sprite("Non-integer values: 3.40 ± 1.05 (n = 10).", "m.docx")
+        self.assertEqual(len(gmr_nonint), 0, f"'Non-integer' must not trigger GRIMMER: {gmr_nonint}")
+
+        # 2. SPRITE out-of-scale mean (6.00 ± 0.00 on 1-5 scale) MUST be flagged!
+        _, _, _, spr_oos = pa._scan_statcheck_grim_grimmer_sprite("Integer 1-5 scale: 6.00 ± 0.00 (n = 10).", "m.docx")
+        self.assertEqual(len(spr_oos), 1)
+        self.assertEqual(spr_oos[0]["kind"], "mean_out_of_scale")
+
+        # 3. Identifiers: zero FP on GSEABase / GSE123456_series_matrix.txt.gz; catches NCT123 & RRID:AB-12345!
+        ac_clean, _, _ = pa._scan_identifiers_and_reagents("Loaded GSEABase and GSE123456_series_matrix.txt.gz cleanly.", "m.docx")
+        self.assertEqual(len(ac_clean), 0, f"Unexpected GEO FP: {ac_clean}")
+        ac_bad, _, _ = pa._scan_identifiers_and_reagents("临床试验NCT123 与抗体 RRID:AB-12345。", "m.docx")
+        self.assertEqual(len(ac_bad), 2, f"Must catch NCT123 and RRID:AB-12345: {ac_bad}")
+
+        # 4. End-to-end edge cases: SD/SEM without Mean & 2 blocks, qPCR log2FC+negFC, WB ZeroDiv & 10x error,
+        #    split-column Word table StatCheck, keyword-stuffing retraction rejection, and stale schema 3.0 block!
+        d_edge = self.base / "pr2_r2_edge"
+        d_edge.mkdir()
+        wb = openpyxl.Workbook()
+        ws_sd = wb.active
+        ws_sd.title = "TwoBlocks"
+        ws_sd.append(["r1", "r2", "r3", "SD", "t1", "t2", "t3", "SD"])
+        ws_sd.append([1, 2, 3, 1.0, 10, 11, 12, 1.0])  # Both blocks have exact SD=1.0 -> 0 errors!
+        ws_q = wb.create_sheet("qPCR")
+        ws_q.append(["Sample", "ddCt", "log2 fold change", "2^-ddCt"])
+        ws_q.append(["S1", 2, -2, 0.25])  # Valid! log2FC col must NOT be picked!
+        ws_q.append(["S2", 10, -10, -0.01])  # Negative FC -> MUST flag!
+        ws_wb = wb.create_sheet("WB")
+        ws_wb.append(["Lane", "AKT", "p-AKT", "Actin", "AKT/Actin"])
+        ws_wb.append(["L1", 20, 99, 10, 1.0])
+        ws_wb.append(["L2", 20, 99, 10, 1.0])
+        ws_wb.append(["L3", 20, 99, 10, -1.0])
+        ws_wb.append(["L4", 20, 99, 10, -1.0])  # scale_factors=[2,2,-2,-2] -> NO ZeroDivisionError, flags bad ratios!
+        wb.save(d_edge / "Data.xlsx")
+
+        md = docx.Document()
+        tb = md.add_table(rows=2, cols=3)
+        tb.cell(0, 0).text = "Metric"
+        tb.cell(0, 1).text = "Statistic"
+        tb.cell(0, 2).text = "P value"
+        tb.cell(1, 0).text = "Weight"
+        tb.cell(1, 1).text = "t(18) = 2.10"
+        tb.cell(1, 2).text = "P = 0.004"  # Split across 2 cells -> MUST be caught!
+        md.save(d_edge / "Manuscript.docx")
+
+        pf = json.loads(self._run_tool("preflight", "--root", str(d_edge), "--run-id", "pr2-r2").stdout)
+        sc = json.loads(Path(pf["scan_summary_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(sc["schema_version"], "3.2")
+        self.assertEqual(len(sc["tabular"]["sd_sem_errors"]), 0, f"Two separate replicate blocks must NOT be pooled: {sc['tabular']['sd_sem_errors']}")
+        self.assertEqual(len(sc["tabular"]["qpcr_ddct_errors"]), 1, f"Must catch ONLY negative FC S2, not log2FC: {sc['tabular']['qpcr_ddct_errors']}")
+        self.assertGreaterEqual(len(sc["tabular"]["wb_ratio_errors"]), 1)
+        self.assertEqual(len(sc["documents"]["statcheck_inconsistencies"]), 1, f"Split Word table stat must be caught: {sc['documents']['statcheck_inconsistencies']}")
+
+        # Keyword-stuffing retraction WITHOUT rationale or sheet/coord MUST NOT clear hits -> stays FIX!
+        f_stuff = self.base / "pr2_r2_stuff.json"
+        f_stuff.write_text(json.dumps({
+            "run_id": "pr2-r2", "manifest_fingerprint": pf["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "retracted_notes": ["Data.xlsx D3 qpcr ratio", "Manuscript.docx statcheck"],
+            "coverage": [
+                {"item": "Data.xlsx", "source_files": "Data.xlsx", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "Manuscript.docx", "source_files": "Manuscript.docx", "status": "已核查，未发现明确错误", "note": "ok"},
+            ],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_st = json.loads(self._run_tool("export-report", "--findings", str(f_stuff), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean").stdout)
+        self.assertEqual(o_st["decision"], "FIX")
+
+        # Stale schema_version 3.0 scan_summary.json MUST block official export (rc=2)!
+        sc["schema_version"] = "3.0"
+        Path(pf["scan_summary_path"]).write_text(json.dumps(sc, ensure_ascii=False), encoding="utf-8")
+        r_stale = self._run_tool("export-report", "--findings", str(f_stuff), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean")
+        self.assertEqual(r_stale.returncode, 2, f"Stale schema 3.0 must block official export: {r_stale.stdout}")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr2-r2", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"]).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

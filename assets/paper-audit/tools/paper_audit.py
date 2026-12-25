@@ -1290,6 +1290,23 @@ def _scan_tabular_files(entries: list[dict[str, Any]]) -> dict[str, Any]:
     summary_recompute_mismatches: list[dict[str, Any]] = []
     summary_recompute_total = 0
     factor100_total = 0
+    survival_domain_errors: list[dict[str, Any]] = []
+    survival_domain_total = 0
+    survival_logrank_results: list[dict[str, Any]] = []
+    percent_closure_errors: list[dict[str, Any]] = []
+    percent_closure_total = 0
+    qpcr_ddct_errors: list[dict[str, Any]] = []
+    qpcr_ddct_total = 0
+    wb_ratio_errors: list[dict[str, Any]] = []
+    wb_ratio_total = 0
+    sd_sem_errors: list[dict[str, Any]] = []
+    sd_sem_total = 0
+    table_primer_errors: list[dict[str, Any]] = []
+    table_primer_total = 0
+    table_accession_errors: list[dict[str, Any]] = []
+    table_accession_total = 0
+    table_cell_line_hits: list[dict[str, Any]] = []
+    table_cell_line_total = 0
     cat_by_rel = {e["rel_path"]: e["category"] for e in entries}
 
     # Separate harmless auxiliary files from unparsed scientific/manuscript/archive formats (fixes N-P0-2, P1-12 & R3-P1-3)
@@ -1481,6 +1498,464 @@ def _scan_tabular_files(entries: list[dict[str, Any]]) -> dict[str, Any]:
                                         }
                                     )
                 break
+
+            # PR 2 (P1): Independent SD/SEM recomputation per contiguous replicate block (works with or without Mean col, never pools 2 blocks!)
+            sd_hdr_re = re.compile(r"^(?:sd|s\.?d\.?|std|stdev|标准差)(?:\s*\(.*\))?$", re.I)
+            sem_hdr_re = re.compile(r"^(?:sem|s\.?e\.?m\.?|se|标准误)(?:\s*\(.*\))?$", re.I)
+            for hdr_r in range(min(10, len(rows))):
+                hdr_row = [str(c).strip() if c is not None else "" for c in rows[hdr_r]]
+                sd_cols = [ci for ci, h in enumerate(hdr_row) if h and sd_hdr_re.match(h)]
+                sem_cols = [ci for ci, h in enumerate(hdr_row) if h and sem_hdr_re.match(h)]
+                if not (sd_cols or sem_cols):
+                    continue
+
+                def _find_adjacent_rep_block(stat_col: int) -> list[int]:
+                    # Walk left past immediately adjacent Mean/SD/SEM summary columns, then collect contiguous replicate cols (including col 0 if replicate-named!)
+                    cursor = stat_col - 1
+                    while cursor >= 0 and (
+                        mean_hdr_re.match(hdr_row[cursor]) or sd_hdr_re.match(hdr_row[cursor]) or sem_hdr_re.match(hdr_row[cursor])
+                    ):
+                        cursor -= 1
+                    left_blk: list[int] = []
+                    for ci in range(cursor, -1, -1):
+                        h_c = hdr_row[ci]
+                        if (
+                            h_c
+                            and not mean_hdr_re.match(h_c)
+                            and not sd_hdr_re.match(h_c)
+                            and not sem_hdr_re.match(h_c)
+                            and ci not in p_col_indices
+                            and ci not in fdr_col_indices
+                            and not non_rep_re.match(h_c)
+                            and (rep_explicit_re.match(h_c) or re.match(r"^[A-Za-z\u4e00-\u9fff]+[\s_-]*\d+$", h_c))
+                        ):
+                            left_blk.append(ci)
+                        else:
+                            break
+                    left_blk.reverse()
+                    if _is_replicate_group(left_blk, hdr_row):
+                        return left_blk
+                    # Fallback: walk right past summary cols
+                    cursor_r = stat_col + 1
+                    while cursor_r < len(hdr_row) and (
+                        mean_hdr_re.match(hdr_row[cursor_r]) or sd_hdr_re.match(hdr_row[cursor_r]) or sem_hdr_re.match(hdr_row[cursor_r])
+                    ):
+                        cursor_r += 1
+                    right_blk: list[int] = []
+                    for ci in range(cursor_r, len(hdr_row)):
+                        h_c = hdr_row[ci]
+                        if (
+                            h_c
+                            and not mean_hdr_re.match(h_c)
+                            and not sd_hdr_re.match(h_c)
+                            and not sem_hdr_re.match(h_c)
+                            and ci not in p_col_indices
+                            and ci not in fdr_col_indices
+                            and not non_rep_re.match(h_c)
+                            and (rep_explicit_re.match(h_c) or re.match(r"^[A-Za-z\u4e00-\u9fff]+[\s_-]*\d+$", h_c))
+                        ):
+                            right_blk.append(ci)
+                        else:
+                            break
+                    return right_blk if _is_replicate_group(right_blk, hdr_row) else []
+
+                for sc in sd_cols:
+                    rep_blk = _find_adjacent_rep_block(sc)
+                    if not rep_blk:
+                        continue
+                    for r_idx in range(hdr_r + 1, len(rows)):
+                        row = rows[r_idx]
+                        if sc >= len(row):
+                            continue
+                        rep_sd = _as_float(row[sc])
+                        if rep_sd is None or rep_sd < 0:
+                            continue
+                        r_nums = [v for v in (_as_float(row[ci]) for ci in rep_blk if ci < len(row)) if v is not None]
+                        if len(r_nums) < 2:
+                            continue
+                        sd_sample = statistics.stdev(r_nums)
+                        sd_pop = statistics.pstdev(r_nums)
+                        sem_calc = sd_sample / math.sqrt(len(r_nums))
+                        tol_sd = max(0.02, 0.02 * max(sd_sample, rep_sd))
+                        if abs(rep_sd - sd_sample) > tol_sd and abs(rep_sd - sd_pop) > tol_sd:
+                            tol_sem = max(0.02, 0.025 * max(sem_calc, rep_sd))
+                            is_swap = abs(rep_sd - sem_calc) <= tol_sem and abs(sd_sample - sem_calc) > tol_sd
+                            sd_sem_total += 1
+                            if len(sd_sem_errors) < 40:
+                                sd_sem_errors.append(
+                                    {
+                                        "file": rel,
+                                        "sheet": sname,
+                                        "row": r_idx + 1,
+                                        "coord": f"{col_index_to_letter(sc + 1)}{r_idx + 1}",
+                                        "kind": "sd_sem_swap" if is_swap else "sd_mismatch",
+                                        "reported_value": rep_sd,
+                                        "recomputed_sd": round(sd_sample, 4),
+                                        "recomputed_sem": round(sem_calc, 4),
+                                        "n": len(r_nums),
+                                    }
+                                )
+                for ec in sem_cols:
+                    rep_blk = _find_adjacent_rep_block(ec)
+                    if not rep_blk:
+                        continue
+                    for r_idx in range(hdr_r + 1, len(rows)):
+                        row = rows[r_idx]
+                        if ec >= len(row):
+                            continue
+                        rep_sem = _as_float(row[ec])
+                        if rep_sem is None or rep_sem < 0:
+                            continue
+                        r_nums = [v for v in (_as_float(row[ci]) for ci in rep_blk if ci < len(row)) if v is not None]
+                        if len(r_nums) < 2:
+                            continue
+                        sd_sample = statistics.stdev(r_nums)
+                        sem_calc = sd_sample / math.sqrt(len(r_nums))
+                        tol_sem = max(0.02, 0.025 * max(sem_calc, rep_sem))
+                        if abs(rep_sem - sem_calc) > tol_sem:
+                            tol_sd = max(0.02, 0.025 * max(sd_sample, rep_sem))
+                            is_rev_swap = abs(rep_sem - sd_sample) <= tol_sd and abs(sd_sample - sem_calc) > tol_sem
+                            sd_sem_total += 1
+                            if len(sd_sem_errors) < 40:
+                                sd_sem_errors.append(
+                                    {
+                                        "file": rel,
+                                        "sheet": sname,
+                                        "row": r_idx + 1,
+                                        "coord": f"{col_index_to_letter(ec + 1)}{r_idx + 1}",
+                                        "kind": "sem_sd_swap" if is_rev_swap else "sem_mismatch",
+                                        "reported_value": rep_sem,
+                                        "recomputed_sd": round(sd_sample, 4),
+                                        "recomputed_sem": round(sem_calc, 4),
+                                        "n": len(r_nums),
+                                    }
+                                )
+                break
+
+            # PR 2 (P1 #3 & P2): Score candidate header rows across first 10 rows (avoids picking title rows!)
+            wetlab_hdr_r = None
+            wetlab_hdr: list[str] = []
+            best_hdr_score = -1
+            wl_kw_re = re.compile(
+                r"(?:event|status|censor|day|time|survival|group|arm|ddct|ΔΔct|2\^|fold|%|percent|pct|actin|gapdh|tubulin|primer|sequence|seq|oligo|sample|mouse|lane|target|sd|sem|mean|/)",
+                re.I,
+            )
+            for hr in range(min(10, len(rows))):
+                cand_h = [str(c).strip() if c is not None else "" for c in rows[hr]]
+                non_empty = [c for c in cand_h if c and _as_float(c) is None]
+                if len(non_empty) < 2:
+                    continue
+                kw_hits = sum(1 for c in non_empty if wl_kw_re.search(c))
+                score = kw_hits * 10 + min(len(non_empty), 8)
+                if score > best_hdr_score:
+                    best_hdr_score = score
+                    wetlab_hdr_r = hr
+                    wetlab_hdr = cand_h
+
+            if wetlab_hdr_r is not None:
+                wl_lower = [h.lower() for h in wetlab_hdr]
+                wl_body = rows[wetlab_hdr_r + 1 :]
+
+                def _find_wl_col(pat: str, exclude_pat: str = "") -> int | None:
+                    for i, h in enumerate(wl_lower):
+                        if h and re.search(pat, h):
+                            if exclude_pat and re.search(exclude_pat, h):
+                                continue
+                            return i
+                    return None
+
+                # (a) Survival domain check + Mantel-Cox log-rank P computation (handles Censored coding & numeric group 0!)
+                ev_col = _find_wl_col(r"^(?:event|status|censor(?:ed|ing)?|death|dead|outcome|结局|事件|状态)(?:[\s_(]|$)")
+                dy_col = _find_wl_col(r"^(?:day|days|time|survival(?:[\s_]*(?:day|time|month|week))?|os(?:[\s_]*(?:time|day|month))?|pfs(?:[\s_]*(?:time|day|month))?|天数|生存时间|时间)(?:[\s_(]|$)")
+                gr_col = _find_wl_col(r"^(?:group|arm|treatment|cohort|condition|组别|分组)(?:[\s_(]|$)")
+                if ev_col is not None and dy_col is not None:
+                    ev_is_censored_flag = bool(re.search(r"^censor(?:ed|ing)?(?:[\s_(]|$)", wl_lower[ev_col]))
+                    clean_times: list[float] = []
+                    clean_events: list[int] = []
+                    clean_groups: list[str] = []
+                    excluded_surv_rows = 0
+                    for bi, r in enumerate(wl_body):
+                        row_num = wetlab_hdr_r + 2 + bi
+                        if ev_col >= len(r) or dy_col >= len(r):
+                            continue
+                        raw_ev = r[ev_col]
+                        raw_dy = r[dy_col]
+                        if (raw_ev is None or str(raw_ev).strip() == "") and (raw_dy is None or str(raw_dy).strip() == ""):
+                            continue
+                        ev_v = _as_float(raw_ev)
+                        dy_v = _as_float(raw_dy)
+                        row_ok = True
+                        if ev_v is None or ev_v not in (0.0, 1.0):
+                            row_ok = False
+                            survival_domain_total += 1
+                            if len(survival_domain_errors) < 40:
+                                survival_domain_errors.append(
+                                    {
+                                        "file": rel,
+                                        "sheet": sname,
+                                        "row": row_num,
+                                        "coord": f"{col_index_to_letter(ev_col + 1)}{row_num}",
+                                        "kind": "invalid_event_code",
+                                        "value": ev_v if ev_v is not None else str(raw_ev),
+                                        "detail": f"生存事件编码应为 0/1，检出 {raw_ev!r}",
+                                    }
+                                )
+                        if dy_v is None or dy_v < 0:
+                            row_ok = False
+                            survival_domain_total += 1
+                            if len(survival_domain_errors) < 40:
+                                survival_domain_errors.append(
+                                    {
+                                        "file": rel,
+                                        "sheet": sname,
+                                        "row": row_num,
+                                        "coord": f"{col_index_to_letter(dy_col + 1)}{row_num}",
+                                        "kind": "negative_survival_time",
+                                        "value": dy_v if dy_v is not None else str(raw_dy),
+                                        "detail": f"生存时间非法或为负值：{raw_dy!r}",
+                                    }
+                                )
+                        if not row_ok:
+                            excluded_surv_rows += 1
+                            continue
+                        if gr_col is not None and gr_col < len(r) and r[gr_col] is not None:
+                            g_str = str(r[gr_col]).strip()
+                            if g_str != "":
+                                ev_int = (1 - int(ev_v)) if ev_is_censored_flag else int(ev_v)
+                                clean_times.append(float(dy_v))
+                                clean_events.append(ev_int)
+                                clean_groups.append(g_str)
+                    if len(clean_times) >= 4 and len(set(clean_groups)) == 2:
+                        lr_chi2, lr_p, lr_grps = _compute_mantel_cox_logrank(clean_times, clean_events, clean_groups)
+                        if lr_p is not None:
+                            fk_panel = _extract_fig_key(sname, keep_panel=True)
+                            if fk_panel == "UNGROUPED":
+                                fk_panel = _extract_fig_key(rel, keep_panel=True)
+                            survival_logrank_results.append(
+                                {
+                                    "file": rel,
+                                    "sheet": sname,
+                                    "figure_key": fk_panel,
+                                    "figure_base": _extract_fig_key(sname, keep_panel=False) if _extract_fig_key(sname, keep_panel=False) != "UNGROUPED" else _extract_fig_key(rel, keep_panel=False),
+                                    "groups": lr_grps,
+                                    "n_valid": len(clean_times),
+                                    "excluded_rows": excluded_surv_rows,
+                                    "event_inverted_from_censored": ev_is_censored_flag,
+                                    "chi2": round(lr_chi2, 4) if lr_chi2 is not None else None,
+                                    "logrank_p": float(f"{lr_p:.10g}"),
+                                }
+                            )
+
+                # (b) Flow cytometry / composition percentage closure (supports BOTH 0..100% AND 0..1 Excel fraction scales!)
+                pct_cols = [
+                    i
+                    for i, h in enumerate(wetlab_hdr)
+                    if h and ("%" in h or re.search(r"\b(?:percent|pct|proportion|fraction)\b|占比|百分比", h, re.I))
+                    and not re.search(r"\b(?:total|sum)\b|合计|总计", h, re.I)
+                ]
+                if len(pct_cols) >= 3:
+                    row_sums: list[tuple[int, float, float]] = []
+                    for bi, r in enumerate(wl_body):
+                        vals = [_as_float(r[ci]) for ci in pct_cols if ci < len(r)]
+                        if len(vals) == len(pct_cols) and all(v is not None for v in vals):
+                            num_v = [float(v) for v in vals if v is not None]
+                            row_sums.append((wetlab_hdr_r + 2 + bi, sum(num_v), max(num_v)))
+                    if len(row_sums) >= 3:
+                        near100 = sum(1 for _, s, _ in row_sums if abs(s - 100.0) <= 2.0)
+                        near1 = sum(1 for _, s, mx in row_sums if abs(s - 1.0) <= 0.02 and mx <= 1.05)
+                        if near100 >= 0.60 * len(row_sums):
+                            for row_num, s_val, _ in row_sums:
+                                if abs(s_val - 100.0) > 2.0:
+                                    percent_closure_total += 1
+                                    if len(percent_closure_errors) < 40:
+                                        percent_closure_errors.append(
+                                            {
+                                                "file": rel,
+                                                "sheet": sname,
+                                                "row": row_num,
+                                                "coord": f"Row {row_num}",
+                                                "scale": "percent_100",
+                                                "sum_pct": round(s_val, 3),
+                                                "pct_cols": [wetlab_hdr[ci] for ci in pct_cols],
+                                            }
+                                        )
+                        elif near1 >= 0.60 * len(row_sums):
+                            for row_num, s_val, _ in row_sums:
+                                if abs(s_val - 1.0) > 0.02:
+                                    percent_closure_total += 1
+                                    if len(percent_closure_errors) < 40:
+                                        percent_closure_errors.append(
+                                            {
+                                                "file": rel,
+                                                "sheet": sname,
+                                                "row": row_num,
+                                                "coord": f"Row {row_num}",
+                                                "scale": "fraction_1",
+                                                "sum_pct": round(s_val * 100.0, 3),
+                                                "pct_cols": [wetlab_hdr[ci] for ci in pct_cols],
+                                            }
+                                        )
+
+                # (c) qPCR 2^-ddCt direction & arithmetic consistency (prioritizes explicit 2^-ddCt col, excludes log2/log10 FC, requires fc > 0!)
+                ddct_col = _find_wl_col(r"^(?:ddct|ΔΔct|δδct|delta[\s_-]*delta[\s_-]*ct)$")
+                fc_col = _find_wl_col(r"2\s*\^\s*\(?\s*[-−–]?\s*(?:dd|ΔΔ|δδ)ct", exclude_pat=r"\blog\d*\b|\bln\b")
+                if fc_col is None:
+                    fc_col = _find_wl_col(r"(?:fold[\s_-]*change|relative[\s_-]*(?:expression|mrna|level))", exclude_pat=r"\blog\d*\b|\bln\b")
+                if ddct_col is not None and fc_col is not None and ddct_col != fc_col:
+                    for bi, r in enumerate(wl_body):
+                        row_num = wetlab_hdr_r + 2 + bi
+                        if ddct_col >= len(r) or fc_col >= len(r):
+                            continue
+                        dd_v = _as_float(r[ddct_col])
+                        fc_v = _as_float(r[fc_col])
+                        if dd_v is None or fc_v is None or abs(dd_v) > 40:
+                            continue
+                        exp_fc = 2.0 ** (-dd_v)
+                        inv_fc = 2.0 ** dd_v
+                        tol_fc = max(1e-6, 0.03 * max(abs(exp_fc), abs(fc_v)))
+                        if fc_v <= 0 or abs(fc_v - exp_fc) > tol_fc:
+                            inverted = fc_v > 0 and abs(dd_v) > 0.05 and abs(fc_v - inv_fc) <= max(1e-4, 0.03 * max(abs(inv_fc), abs(fc_v)))
+                            qpcr_ddct_total += 1
+                            if len(qpcr_ddct_errors) < 40:
+                                qpcr_ddct_errors.append(
+                                    {
+                                        "file": rel,
+                                        "sheet": sname,
+                                        "row": row_num,
+                                        "coord": f"{col_index_to_letter(fc_col + 1)}{row_num}",
+                                        "ddct": dd_v,
+                                        "reported_fc": fc_v,
+                                        "expected_2_neg_ddct": round(exp_fc, 6),
+                                        "inverted_sign": inverted,
+                                    }
+                                )
+
+                # (d) WB / Densitometry explicit A/B ratio consistency (exact match priority, safe positive normalization ONLY when justified!)
+                unit_slash_re = re.compile(r"^(?:mg|ug|μg|ng|pg|mmol|umol|μmol|cells?|cfu|pfu|u|iu|g|kg|ml|ul|μl|n|m)/(?:ml|l|ul|μl|dl|kg|g|m2|a|min|h|hr|s|day|wk|well)$", re.I)
+
+                def _match_wb_col(q: str, skip_cols: set[int]) -> int | None:
+                    # Priority 1: exact match; Priority 2: exact prefix + separator (e.g. 'akt_gray', NOT 'p-akt' for 'akt'!)
+                    for k, x in enumerate(wl_lower):
+                        if k not in skip_cols and x == q:
+                            return k
+                    cands = [
+                        k
+                        for k, x in enumerate(wl_lower)
+                        if k not in skip_cols and x and (x.startswith(q + "_") or x.startswith(q + " ") or x.startswith(q + "("))
+                    ]
+                    return cands[0] if len(cands) == 1 else None
+
+                for ci, h in enumerate(wetlab_hdr):
+                    if not h or "/" not in h or unit_slash_re.match(h.strip()):
+                        continue
+                    m_rat = re.match(r"^(?:(?:rel(?:ative)?|norm(?:alized)?|fold)[\s_-]*)?([^/()]+?)\s*/\s*([^/()]+?)(?:\s*\(.*\))?$", h.strip(), re.I)
+                    if not m_rat:
+                        continue
+                    num_q = m_rat.group(1).strip().lower()
+                    den_q = m_rat.group(2).strip().lower()
+                    if len(num_q) < 2 or len(den_q) < 2 or num_q.isdigit() or den_q.isdigit():
+                        continue
+                    a_col = _match_wb_col(num_q, {ci})
+                    b_col = _match_wb_col(den_q, {ci, a_col} if a_col is not None else {ci})
+                    if a_col is not None and b_col is not None:
+                        triples: list[tuple[int, float, float]] = []
+                        for bi, r in enumerate(wl_body):
+                            row_num = wetlab_hdr_r + 2 + bi
+                            if max(a_col, b_col, ci) >= len(r):
+                                continue
+                            av, bv, rv = _as_float(r[a_col]), _as_float(r[b_col]), _as_float(r[ci])
+                            if av is not None and bv is not None and rv is not None and abs(bv) > 1e-9:
+                                triples.append((row_num, av / bv, rv))
+                        if len(triples) >= 2:
+                            hdr_claims_norm = bool(re.search(r"(?:norm|rel|fold|ctrl|control|相对|归一)", h, re.I))
+                            has_unit_ctrl = any(abs(rep_r - 1.0) <= 0.02 for _, _, rep_r in triples)
+                            pos_factors = [
+                                raw_r / rep_r
+                                for _, raw_r, rep_r in triples
+                                if rep_r > 1e-9 and raw_r > 1e-9 and math.isfinite(raw_r / rep_r)
+                            ]
+                            norm_k = 1.0
+                            raw_ok_cnt = sum(1 for _, raw_r, rep_r in triples if abs(raw_r - rep_r) <= max(0.01, 0.02 * max(abs(raw_r), abs(rep_r))))
+                            # Only allow positive control normalization if header says normalized OR a control row is normalized to 1.0!
+                            if (hdr_claims_norm or has_unit_ctrl) and raw_ok_cnt < 0.60 * len(triples) and len(pos_factors) >= 2:
+                                med_k = statistics.median(pos_factors)
+                                if med_k > 1e-9 and math.isfinite(med_k):
+                                    norm_ok_cnt = sum(
+                                        1
+                                        for _, raw_r, rep_r in triples
+                                        if abs((raw_r / med_k) - rep_r) <= max(0.01, 0.02 * max(abs(raw_r / med_k), abs(rep_r)))
+                                    )
+                                    if norm_ok_cnt >= 0.60 * len(triples):
+                                        norm_k = med_k
+                            for row_num, raw_r, rep_r in triples:
+                                exp_r = raw_r / norm_k
+                                tol_r = max(0.01, 0.02 * max(abs(exp_r), abs(rep_r)))
+                                if abs(rep_r - exp_r) > tol_r:
+                                    wb_ratio_total += 1
+                                    if len(wb_ratio_errors) < 40:
+                                        wb_ratio_errors.append(
+                                            {
+                                                "file": rel,
+                                                "sheet": sname,
+                                                "row": row_num,
+                                                "coord": f"{col_index_to_letter(ci + 1)}{row_num}",
+                                                "ratio_col": h,
+                                                "reported_ratio": rep_r,
+                                                "expected_ratio": round(exp_r, 4),
+                                                "normalized_factor": round(norm_k, 4) if norm_k != 1.0 else 1.0,
+                                            }
+                                        )
+
+                # (e) Table-level primer / accession / cell-line check across ALL rows (explicit warning if >50k rows, no silent 2k drop!)
+                primer_seq_cols = {
+                    i
+                    for i, h in enumerate(wl_lower)
+                    if h
+                    and re.search(r"(?:sequence|\bseq\b|oligo|sirna|shrna|sgrna|grna|序列|primer(?:[\s_-]*(?:f|r|fwd|rev|forward|reverse|seq|sequence))?$)", h)
+                    and not re.search(r"\b(?:name|id|gene|target|symbol|length|tm|gc|product|amplicon)\b|名称|基因|长度", h)
+                }
+                if len(wl_body) > 50000:
+                    coverage_warnings.append(
+                        {
+                            "file": rel,
+                            "sheet": sname,
+                            "check": "table_reagent_row_limit",
+                            "status": "partial",
+                            "blocking": False,
+                            "reason": f"{sname} 超过 50,000 行，仅对前 50,000 行执行试剂/引物/细胞系扫描",
+                        }
+                    )
+                for bi, r in enumerate(wl_body[:50000]):
+                    row_num = wetlab_hdr_r + 2 + bi
+                    for ci, cell in enumerate(r):
+                        if not isinstance(cell, str):
+                            continue
+                        ct = cell.strip()
+                        if len(ct) < 2:
+                            continue
+                        coord_str = f"{sname}!{col_index_to_letter(ci + 1)}{row_num}"
+                        cell_primer_hit = False
+                        if ci in primer_seq_cols:
+                            p_err = _validate_primer_candidate(ct, rel, coord_str)
+                            if p_err is not None:
+                                cell_primer_hit = True
+                                table_primer_total += 1
+                                if len(table_primer_errors) < 30:
+                                    table_primer_errors.append(p_err)
+                        a_e, p_e, c_e = _scan_identifiers_and_reagents(ct, rel, source_tag=coord_str)
+                        for x in a_e:
+                            table_accession_total += 1
+                            if len(table_accession_errors) < 30:
+                                table_accession_errors.append(x)
+                        if not cell_primer_hit:
+                            for x in p_e:
+                                table_primer_total += 1
+                                if len(table_primer_errors) < 30:
+                                    table_primer_errors.append(x)
+                        for x in c_e:
+                            table_cell_line_total += 1
+                            if len(table_cell_line_hits) < 30:
+                                table_cell_line_hits.append(x)
 
             for hdr_r, pc, pname, fc, fname in paired_cols:
                 bad_rows = []
@@ -1810,6 +2285,23 @@ def _scan_tabular_files(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "constant_ratio_pairs": constant_ratios[:40],
         "factor100_suspects_total": factor100_total,
         "factor100_suspects": factor100_suspects[:60],
+        "survival_domain_errors_total": survival_domain_total,
+        "survival_domain_errors": survival_domain_errors[:40],
+        "survival_logrank_results": survival_logrank_results,
+        "percent_closure_errors_total": percent_closure_total,
+        "percent_closure_errors": percent_closure_errors[:40],
+        "qpcr_ddct_errors_total": qpcr_ddct_total,
+        "qpcr_ddct_errors": qpcr_ddct_errors[:40],
+        "wb_ratio_errors_total": wb_ratio_total,
+        "wb_ratio_errors": wb_ratio_errors[:40],
+        "sd_sem_errors_total": sd_sem_total,
+        "sd_sem_errors": sd_sem_errors[:40],
+        "table_accession_errors_total": table_accession_total,
+        "table_accession_errors": table_accession_errors[:30],
+        "table_primer_errors_total": table_primer_total,
+        "table_primer_errors": table_primer_errors[:30],
+        "table_cell_line_hits_total": table_cell_line_total,
+        "table_cell_line_hits": table_cell_line_hits[:30],
         "consecutive_duplicates": consecutive_dups[:60],
         "cross_sheet_exact_duplicates_total": len(cross_dups),
         "cross_sheet_exact_duplicates": cross_dups[:60],
@@ -1820,6 +2312,368 @@ def _scan_tabular_files(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 _SUPERSCRIPT_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+
+# Curated offline watchlist of misidentified / contaminated / non-verifiable cell lines (ICLAC v13 + Cabanac/Byrne)
+_UNAMBIGUOUS_BAD_CELL_LINES: dict[str, str] = {
+    "BGC-803": "不可核实/疑似错拼胃癌细胞系（Cabanac/Byrne 名单，常见于 BGC-823 混淆，且 BGC-823 为 HeLa 污染系）",
+    "BGC-823": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "MGC-803": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "MGC-823": "不可核实/疑似错拼细胞系（Cabanac/Byrne 名单）",
+    "SGC-7901": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "HGC-7901": "不可核实/疑似错拼细胞系（Cabanac/Byrne 名单）",
+    "BSG-803": "不可核实/疑似错拼细胞系（Cabanac/Byrne 名单）",
+    "BSG-823": "不可核实/疑似错拼细胞系（Cabanac/Byrne 名单）",
+    "BEL-7402": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "BEL-7404": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "SMMC-7721": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "QSG-7701": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "HL-7702": "ICLAC 登记被 HeLa 交叉污染的细胞系（L-02/LO2 同源）",
+    "L-02": "ICLAC 登记被 HeLa 交叉污染的细胞系（常称正常肝细胞）",
+    "Eca-109": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "EC109": "ICLAC 登记被 HeLa 交叉污染的细胞系（Eca-109）",
+    "Tca-8113": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "HEp-2": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "HBL-100": "ICLAC 登记含 Y 染色体/非正常乳腺上皮来源细胞系",
+    "MDA-MB-435": "ICLAC 登记实为黑色素瘤 M14 而非乳腺癌细胞系",
+    "INT 407": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "INT-407": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "Chang liver": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "WISH": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+}
+_CONTEXT_GATED_BAD_CELL_LINES: dict[str, str] = {
+    "KB": "ICLAC 登记被 HeLa 交叉污染的细胞系",
+    "LO2": "ICLAC 登记被 HeLa 交叉污染的细胞系（L-02）",
+}
+
+
+def _compute_mantel_cox_logrank(
+    times: list[float], events: list[int], groups: list[str]
+) -> tuple[float | None, float | None, list[str]]:
+    """Exact two-group Mantel-Cox log-rank test (returns chi2, p_value, sorted_groups)."""
+    uniq = sorted(set(groups))
+    if len(uniq) != 2:
+        return None, None, uniq
+    g0 = uniq[0]
+    obs_0 = 0.0
+    exp_0 = 0.0
+    var_0 = 0.0
+    event_times = sorted({t for t, e in zip(times, events) if e == 1})
+    if not event_times:
+        return None, None, uniq
+    for t in event_times:
+        n_risk = sum(1 for ti in times if ti >= t)
+        n1_risk = sum(1 for ti, gi in zip(times, groups) if ti >= t and gi == g0)
+        d_all = sum(1 for ti, ei in zip(times, events) if ti == t and ei == 1)
+        d1 = sum(1 for ti, ei, gi in zip(times, events, groups) if ti == t and ei == 1 and gi == g0)
+        if n_risk <= 0:
+            continue
+        obs_0 += d1
+        e_t = d_all * (n1_risk / n_risk)
+        exp_0 += e_t
+        if n_risk > 1:
+            var_0 += d_all * (n1_risk / n_risk) * (1.0 - n1_risk / n_risk) * ((n_risk - d_all) / (n_risk - 1.0))
+    if var_0 <= 1e-12:
+        return None, None, uniq
+    chi2_val = ((obs_0 - exp_0) ** 2) / var_0
+    try:
+        from scipy import stats as sp_stats
+
+        p_val = float(sp_stats.chi2.sf(chi2_val, 1))
+    except Exception:
+        p_val = math.erfc(math.sqrt(chi2_val / 2.0))
+    return chi2_val, p_val, uniq
+
+
+def _grimmer_possible(mean: float, sd: float, n: int, dm: int = 2, ds: int = 2) -> bool:
+    """GRIMMER (Anaya 2016 / Allard 2018): for integer data of size n, test whether an integer sum T
+    and integer sum-of-squares Q can produce the reported mean and sample SD (ddof=1), including exact
+    checks for n=2 (|x1-x2|=sd*sqrt(2) integer with parity T), exact minimum integer sum-of-squares q_min(T,n),
+    and n=3 exact integer decomposition! (fixes Round-2 P1)
+    """
+    if n < 2:
+        return True
+    em = 0.5 * (10.0 ** -dm) + 1e-9
+    es = 0.5 * (10.0 ** -ds) + 1e-9
+    t_lo = math.ceil((mean - em) * n)
+    t_hi = math.floor((mean + em) * n)
+    if t_lo > t_hi:
+        return False
+    sd_lo = max(0.0, sd - es)
+    sd_hi = sd + es
+
+    # Exact n == 2: SD = |x1 - x2| / sqrt(2), so d = |x1 - x2| must be a non-negative integer with d % 2 == T % 2!
+    if n == 2:
+        d_lo = math.ceil(sd_lo * math.sqrt(2.0) - 1e-9)
+        d_hi = math.floor(sd_hi * math.sqrt(2.0) + 1e-9)
+        for T in range(t_lo, t_hi + 1):
+            for d in range(max(0, d_lo), d_hi + 1):
+                if (d & 1) == (T & 1):
+                    return True
+        return False
+
+    for T in range(t_lo, t_hi + 1):
+        # Exact minimum integer sum of squares for n integers summing to T!
+        q_base, r_up = divmod(T, n)
+        q_min_int = r_up * ((q_base + 1) ** 2) + (n - r_up) * (q_base ** 2)
+        q_lo_f = (sd_lo ** 2) * (n - 1) + (T * T) / n
+        q_hi_f = (sd_hi ** 2) * (n - 1) + (T * T) / n
+        q_lo = max(math.ceil(q_lo_f - 1e-9), q_min_int)
+        q_hi = math.floor(q_hi_f + 1e-9)
+        if q_lo > q_hi:
+            continue
+        for Q in range(q_lo, q_hi + 1):
+            if (Q & 1) != (T & 1):
+                continue
+            if n == 3:
+                # Exact check for n=3: 3*Q - T^2 = (a-b)^2 + (b-c)^2 + (a-c)^2 = 2*(u^2 + u*v + v^2)
+                rem3 = 3 * Q - T * T
+                if rem3 < 0 or (rem3 & 1) != 0:
+                    continue
+                target_form = rem3 // 2
+                lim = math.isqrt(target_form) + 1
+                found3 = False
+                for u in range(0, lim + 1):
+                    # Solve v^2 + u*v + (u^2 - target_form) = 0
+                    disc = 4 * target_form - 3 * u * u
+                    if disc < 0:
+                        break
+                    s_disc = math.isqrt(disc)
+                    if s_disc * s_disc == disc and (s_disc - u) >= 0 and ((s_disc - u) & 1) == 0:
+                        v = (s_disc - u) // 2
+                        # Need (T - u - 2*v) divisible by 3 so c is an integer
+                        if (T - u - 2 * v) % 3 == 0 or (T + u + 2 * v) % 3 == 0 or (T - v - 2 * u) % 3 == 0:
+                            found3 = True
+                            break
+                if found3:
+                    return True
+            else:
+                return True
+    return False
+
+
+def _sprite_sd_bounds(mean: float, n: int, lo: int, hi: int, dm: int = 2) -> tuple[str, float, float] | None:
+    """SPRITE (Heathers et al. 2018): returns ('ok', min_sd, max_sd) or ('out_of_scale', lo, hi)
+    when reported mean lies outside [lo, hi] (never fabricates a clamped sum!).
+    """
+    if n < 2 or hi <= lo:
+        return None
+    em = 0.5 * (10.0 ** -dm) + 1e-9
+    if mean < lo - em or mean > hi + em:
+        return ("out_of_scale", float(lo), float(hi))
+    t_lo = max(n * lo, math.ceil((mean - em) * n))
+    t_hi = min(n * hi, math.floor((mean + em) * n))
+    if t_lo > t_hi:
+        return ("grim_infeasible", float(lo), float(hi))
+    t_candidates = list(range(t_lo, t_hi + 1))
+
+    min_sd = float("inf")
+    max_sd = 0.0
+    span = hi - lo
+    for T in t_candidates:
+        k_hi, rem = divmod(T - n * lo, span)
+        if k_hi == n:
+            x_max = [hi] * n
+        else:
+            x_max = [hi] * k_hi + [lo + rem] + [lo] * (n - k_hi - 1)
+        sd_mx = statistics.stdev(x_max)
+        if sd_mx > max_sd:
+            max_sd = sd_mx
+
+        q_base, r_up = divmod(T, n)
+        x_min = [q_base + 1] * r_up + [q_base] * (n - r_up)
+        sd_mn = statistics.stdev(x_min)
+        if sd_mn < min_sd:
+            min_sd = sd_mn
+    return ("ok", min_sd, max_sd)
+
+
+def _validate_primer_candidate(raw_seq: str, rel: str, loc: str) -> dict[str, Any] | None:
+    """Shared primer normalization & IUPAC validation (handles 5'/3' wrappers, en-dash/em-dash, line-wraps)."""
+    s = re.sub(r"^\s*5['′]?\s*[-–—−]?\s*", "", raw_seq.strip())
+    s = re.sub(r"\s*[-–—−]?\s*3['′]?\s*$", "", s)
+    s = re.sub(r"[\s-]+", "", s).upper()
+    if not (12 <= len(s) <= 80):
+        return None
+    # Skip obvious English prose / primer labels containing many spaces or lowercase words like 'GAPDH_forward_primer'
+    if re.search(r"_(?:fwd|rev|for|back|forward|reverse|primer|f|r)\b", raw_seq, re.I):
+        return None
+    bad_chars = sorted(set(re.findall(r"[^ACGTURYSWKMBDHVN]", s)))
+    if not bad_chars:
+        return None
+    # Guard against random non-nucleotide words: at least 55% of characters must look like ACGTU bases!
+    base_frac = sum(1 for ch in s if ch in "ACGTU") / len(s)
+    if base_frac < 0.55:
+        return None
+    return {
+        "file": rel,
+        "location": loc,
+        "sequence": raw_seq.strip()[:64],
+        "invalid_chars": bad_chars,
+    }
+
+
+def _scan_identifiers_and_reagents(
+    text: str, rel: str, source_tag: str = ""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Offline SOTA validators for GEO/NCT/SRA/RRID formats, primer IUPAC bases, and misidentified/problematic cell lines."""
+    acc_errs: list[dict[str, Any]] = []
+    primer_errs: list[dict[str, Any]] = []
+    cell_hits: list[dict[str, Any]] = []
+
+    loc = f"{rel} ({source_tag})" if source_tag else rel
+    # Normalize Unicode hyphens for robust cell-line & primer matching
+    norm_text = text.replace("–", "-").replace("—", "-").replace("−", "-")
+
+    # 1. ASCII-aware Accession & RRID format checks (zero FP on GSEABase or GSE123456_series_matrix.txt.gz, catches NCT123 & Chinese-adjacent IDs!)
+    for kind, rough, strict, hint in (
+        ("GEO", r"(?<![A-Za-z0-9])GSE\d[A-Za-z0-9-]*(?![A-Za-z0-9])", r"^GSE\d{1,7}$", "GEO 登录号应为 GSE + 1~7 位纯数字"),
+        ("ClinicalTrials", r"(?<![A-Za-z0-9])NCT[A-Za-z0-9-]+(?![A-Za-z0-9])", r"^NCT\d{8}$", "ClinicalTrials 注册号应为 NCT + 精确 8 位数字"),
+        ("BioProject", r"(?<![A-Za-z0-9])PRJNA\d[A-Za-z0-9-]*(?![A-Za-z0-9])", r"^PRJNA\d{4,9}$", "BioProject 登录号应为 PRJNA + 纯数字"),
+        ("SRA", r"(?<![A-Za-z0-9])SRR\d[A-Za-z0-9-]*(?![A-Za-z0-9])", r"^SRR\d{5,11}$", "SRA Run 登录号应为 SRR + 纯数字"),
+    ):
+        for m in re.finditer(rough, norm_text):
+            tok = m.group(0).rstrip(".,;:)-")
+            if not re.fullmatch(strict, tok):
+                acc_errs.append({"file": rel, "location": loc, "kind": kind, "value": tok, "reason": hint})
+
+    for m in re.finditer(r"RRID:\s*([A-Za-z]+[_:\-][A-Za-z0-9:_-]+)", norm_text):
+        tok = m.group(1).rstrip(".,;:)")
+        ok_rrid = True
+        if tok.startswith(("AB_", "AB-", "AB:")):
+            ok_rrid = bool(re.fullmatch(r"AB_\d{3,}", tok))
+        elif tok.startswith(("CVCL_", "CVCL-", "CVCL:")):
+            ok_rrid = bool(re.fullmatch(r"CVCL_[A-Z0-9]{4,5}", tok))
+        elif tok.startswith(("SCR_", "SCR-", "SCR:")):
+            ok_rrid = bool(re.fullmatch(r"SCR_\d{5,6}", tok))
+        elif tok.startswith(("Addgene_", "Addgene-", "Addgene:")):
+            ok_rrid = bool(re.fullmatch(r"Addgene_\d{4,7}", tok))
+        if not ok_rrid:
+            acc_errs.append(
+                {
+                    "file": rel,
+                    "location": loc,
+                    "kind": "RRID",
+                    "value": f"RRID:{tok}",
+                    "reason": "RRID 格式异常（例如分隔符错误、数字位混入字母 O 或位数错误）",
+                }
+            )
+
+    # 2. Explicit 5'-...-3' nucleotide primer / oligo IUPAC check (handles line-wrapped PDF sequences!)
+    for m in re.finditer(r"5['′]\s*-\s*([A-Za-z0-9\s]{12,80}?)\s*-\s*3['′]", norm_text):
+        p_err = _validate_primer_candidate(m.group(0), rel, loc)
+        if p_err is not None:
+            primer_errs.append(p_err)
+
+    # 3. Curated problematic / misidentified cell-line watchlist (case-insensitive & Unicode-hyphen normalized!)
+    seen_cl: set[str] = set()
+    for cl, note in _UNAMBIGUOUS_BAD_CELL_LINES.items():
+        if cl in seen_cl:
+            continue
+        if re.search(r"(?<![A-Za-z0-9-])" + re.escape(cl) + r"(?![A-Za-z0-9-])", norm_text, re.I):
+            seen_cl.add(cl)
+            cell_hits.append({"file": rel, "location": loc, "cell_line": cl, "note": note})
+    for cl, note in _CONTEXT_GATED_BAD_CELL_LINES.items():
+        if cl in seen_cl:
+            continue
+        for cm in re.finditer(r"(?<!\d\s)(?<!\d)(?<![A-Za-z0-9-])" + re.escape(cl) + r"(?![A-Za-z0-9-])", norm_text):
+            before = norm_text[max(0, cm.start() - 30) : cm.start()]
+            after = norm_text[cm.end() : min(len(norm_text), cm.end() + 30)]
+            if re.search(r"\d\s*$", before):
+                continue
+            if re.search(r"^\s*(?:cells?|cell\s*lines?|细胞)", after, re.I) or re.search(
+                r"(?:cell\s*lines?|cells?|细胞系)[\s:：,，(（]{1,8}$", before, re.I
+            ):
+                seen_cl.add(cl)
+                cell_hits.append({"file": rel, "location": loc, "cell_line": cl, "note": note})
+                break
+
+    return acc_errs, primer_errs, cell_hits
+
+
+def _extract_docx_all_text(doc: Any) -> tuple[list[str], list[tuple[str, str]]]:
+    """Extract BOTH body paragraphs AND structured Word table rows (joining split cells with ', ' and pairing column headers!)."""
+    para_texts = [p.text for p in doc.paragraphs if p.text.strip()]
+    table_entries: list[tuple[str, str]] = []
+
+    def _walk_tables(tables: Any, prefix: str = "") -> None:
+        for t_i, tbl in enumerate(tables, 1):
+            t_lbl = f"{prefix}Table {t_i}" if not prefix else f"{prefix}.T{t_i}"
+            seen_tcs: set[Any] = set()
+            header_cells: list[str] = []
+            for r_i, row in enumerate(tbl.rows, 1):
+                row_vals: list[str] = []
+                row_raw_cols: list[tuple[int, str]] = []
+                for c_i, cell in enumerate(row.cells, 1):
+                    tc_el = cell._tc
+                    if tc_el in seen_tcs:
+                        continue
+                    seen_tcs.add(tc_el)
+                    c_txt = " ".join(p.text.strip() for p in cell.paragraphs if p.text.strip())
+                    if c_txt:
+                        row_vals.append(c_txt)
+                        row_raw_cols.append((c_i - 1, c_txt))
+                    if cell.tables:
+                        _walk_tables(cell.tables, f"{t_lbl} R{r_i}C{c_i}")
+                if r_i == 1:
+                    header_cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                if row_vals:
+                    # Join with ', ' so split stat cells like [t(18)=2.10] [P=0.004] become 't(18)=2.10, P=0.004'!
+                    joined = ", ".join(row_vals)
+                    if r_i > 1 and header_cells:
+                        # Attach column header context when table header names integer/Likert scale or n column!
+                        hdr_ctx = " ".join(h for h in header_cells if h)
+                        extra_pairs: list[str] = []
+                        for col_idx, val_s in row_raw_cols:
+                            h_nm = header_cells[col_idx] if col_idx < len(header_cells) else ""
+                            if h_nm and re.fullmatch(r"n|sample\s*size", h_nm, re.I) and re.fullmatch(r"\d+", val_s):
+                                extra_pairs.append(f"n = {val_s}")
+                        if re.search(r"(?:integer|likert|scale|整数|评分)", hdr_ctx, re.I):
+                            joined = f"{hdr_ctx}: {joined}"
+                        if extra_pairs:
+                            joined = f"{joined} ({', '.join(extra_pairs)})"
+                    table_entries.append((f"{t_lbl} R{r_i}", joined))
+
+    _walk_tables(doc.tables)
+    return para_texts, table_entries
+
+
+def _extract_manuscript_logrank_claims(text: str, rel: str) -> list[dict[str, Any]]:
+    """Extract manuscript-reported log-rank P values paired with their LOCAL clause Figure reference and decimal precision."""
+    claims: list[dict[str, Any]] = []
+    lr_re = re.compile(
+        r"log[\s-]*rank[^\n。！？]{0,45}?\bP(?:\s*value)?\s*(=|<|>|≤|≥)\s*(\d*\.?\d+(?:[eE][-−–+]?\d+|\s*[×xX]\s*10(?:\^?[-−–+]?\d+|[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))?)",
+        re.I,
+    )
+    fig_re = re.compile(
+        r"(?:Extended\s+Data\s+|Supplementary\s+)?Fig(?:ure)?\.?\s*S?\d+[a-z]?",
+        re.I,
+    )
+    # Split on Chinese terminators, newlines, AND English sentence boundaries (preserving 'Fig. 1b'!)
+    for sent in re.split(r"(?:(?<!Fig)(?<!Eq)(?<!vs)(?<!No)(?<!Dr)\.\s+|[。！？\n]+)", text):
+        if not re.search(r"log[\s-]*rank", sent, re.I):
+            continue
+        for m in lr_re.finditer(sent):
+            op, p_raw = m.group(1), m.group(2)
+            p_val, p_dec = _parse_stat_p_token(p_raw)
+            if p_val is None or not (0.0 <= p_val <= 1.0):
+                continue
+            # Prefer nearest figure reference BEFORE this log-rank match inside the same sentence (else nearest in sentence)
+            before_figs = fig_re.findall(sent[: m.start()])
+            figs = before_figs if before_figs else fig_re.findall(sent)
+            fk_panel = _extract_fig_key(figs[-1], keep_panel=True) if figs else "UNGROUPED"
+            fk_base = _extract_fig_key(figs[-1], keep_panel=False) if figs else "UNGROUPED"
+            claims.append(
+                {
+                    "file": rel,
+                    "figure_key": fk_panel,
+                    "figure_base": fk_base,
+                    "op": op,
+                    "reported_p": p_val,
+                    "reported_p_dec": p_dec,
+                    "snippet": sent.strip()[:180],
+                }
+            )
+    return claims
 
 
 def _parse_stat_p_token(p_raw: str) -> tuple[float | None, int]:
@@ -1839,10 +2693,15 @@ def _parse_stat_p_token(p_raw: str) -> tuple[float | None, int]:
         return None, 4
 
 
-def _scan_statcheck_and_grim(text: str, rel: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """V2.5 SOTA deterministic text detectors: loose biomedical StatCheck (t/F/chi2/r) + strict integer-only GRIM."""
+def _scan_statcheck_grim_grimmer_sprite(
+    text: str, rel: str, source_tag: str = ""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """SOTA deterministic text detectors: StatCheck (t/F/chi2/r) + strict integer-only GRIM, GRIMMER, and SPRITE."""
     stat_issues: list[dict[str, Any]] = []
     grim_issues: list[dict[str, Any]] = []
+    grimmer_issues: list[dict[str, Any]] = []
+    sprite_issues: list[dict[str, Any]] = []
+    loc_tag = f"{rel} ({source_tag})" if source_tag else rel
 
     try:
         from scipy import stats as sp_stats
@@ -1984,23 +2843,23 @@ def _scan_statcheck_and_grim(text: str, rel: str) -> tuple[list[dict[str, Any]],
                     }
                 )
 
-    # 5. GRIM test STRICTLY scoped to explicit integer/Likert/count scales (zero FP on PRS/GSVA/z-score/grade! Fixes P1-10)
+    # 5. GRIM test STRICTLY scoped to explicit integer/Likert/count scales (never matches 'non-integer'! Fixes P1-10 & Round-2 P2)
     grim_ctx_re = re.compile(
-        r"(?:integer|整数|likert|point[\s-]*scale|\b0\s*[-–]\s*(?:5|10|20|100)\s*scale|\b1\s*[-–]\s*(?:5|7|10)\s*scale|评分为整数|离散评分|整数评分|计数|次数|clinical\s+score[^.\n]{0,60}(?:integer|scale|0-10|0-5))",
+        r"(?:(?<!non-)(?<!non\s)\binteger\b|(?<!非)整数|\blikert\b|point[\s-]*scale|\b0\s*[-–—]\s*(?:5|10|20|100)\s*scale|\b1\s*[-–—]\s*(?:5|7|10)\s*scale|评分为整数|离散评分|整数评分|计数|次数|clinical\s+score[^.\n]{0,60}(?:(?<!non-)integer|scale|0-10|0-5))",
         re.I,
     )
     grim_exclude_re = re.compile(
-        r"(?:risk\s+score|polygenic|\bprs\b|gsva|enrichment\s+score|module\s+score|z[\s-]*score|composite\s+score|average\s+of\s+\d+\s+items|tumor\s+grade|ng/ml|mg/dl|ug/ml|μg/ml|pg/ml|mm3|mm³|u/l|mmol/l)",
+        r"(?:non[\s-]*integer|risk\s+score|polygenic|\bprs\b|gsva|enrichment\s+score|module\s+score|z[\s-]*score|composite\s+score|average\s+of\s+\d+\s+items|tumor\s+grade|ng/ml|mg/dl|ug/ml|μg/ml|pg/ml|mm3|mm³|u/l|mmol/l)",
         re.I,
     )
     grim_num_re = re.compile(
-        r"(?:mean|均值|平均值)[^\n.;。；]{0,30}?(\d+\.\d{2})\b[^\n.;。；]{0,50}?\bn\s*=\s*(\d+)\b"
-        r"|\bn\s*=\s*(\d+)\b[^\n.;。；]{0,50}?(?:mean|均值|平均值)[^\n.;。；]{0,20}?(\d+\.\d{2})\b"
-        r"|(\d+\.\d{2})\s*±\s*\d+(?:\.\d+)?[^\n.;。；]{0,50}?\bn\s*=\s*(\d+)\b"
-        r"|\bn\s*=\s*(\d+)\b[^\n.;。；]{0,50}?(\d+\.\d{2})\s*±\s*\d+(?:\.\d+)?",
+        r"(?:mean|均值|平均值)[^\n.;。；]{0,30}?(\d+\.\d{2})(?!\d)[^\n.;。；]{0,50}?\bn\s*=\s*(\d+)\b"
+        r"|\bn\s*=\s*(\d+)\b[^\n.;。；]{0,50}?(?:mean|均值|平均值)[^\n.;。；]{0,20}?(\d+\.\d{2})(?!\d)"
+        r"|(\d+\.\d{2})(?!\d)\s*±\s*\d+(?:\.\d+)?[^\n.;。；]{0,50}?\bn\s*=\s*(\d+)\b"
+        r"|\bn\s*=\s*(\d+)\b[^\n.;。；]{0,50}?(\d+\.\d{2})(?!\d)\s*±\s*\d+(?:\.\d+)?",
         re.I,
     )
-    for sent in re.split(r"[。！？\n]+", text):
+    for sent in re.split(r"(?:(?<!Fig)(?<!Eq)(?<!vs)(?<!No)(?<!Dr)\.\s+|[。！？\n]+)", text):
         if not grim_ctx_re.search(sent) or grim_exclude_re.search(sent):
             continue
         for gm in grim_num_re.finditer(sent):
@@ -2019,6 +2878,7 @@ def _scan_statcheck_and_grim(text: str, rel: str) -> tuple[list[dict[str, Any]],
                 grim_issues.append(
                     {
                         "file": rel,
+                        "location": loc_tag,
                         "reported_mean": mean_val,
                         "n": n_val,
                         "nearest_possible": [round(math.floor(mean_val * n_val) / n_val, 3), round(math.ceil(mean_val * n_val) / n_val, 3)],
@@ -2026,7 +2886,88 @@ def _scan_statcheck_and_grim(text: str, rel: str) -> tuple[list[dict[str, Any]],
                     }
                 )
 
-    return stat_issues[:30], grim_issues[:20]
+        # 6. GRIMMER & SPRITE strictly scoped to explicit integer/Likert scales (full decimal precision, never truncates 4-dec SD!)
+        if not re.search(r"\b(?:sem|s\.?e\.?m\.?|standard\s+error)\b|标准误", sent, re.I):
+            msd_re = re.compile(
+                r"(\d+\.\d+)(?!\d)\s*(?:±|\+/-)\s*(\d+\.\d+)(?!\d)[^\n.;。；]{0,50}?\bn\s*=\s*(\d+)\b"
+                r"|\bn\s*=\s*(\d+)\b[^\n.;。；]{0,50}?(\d+\.\d+)(?!\d)\s*(?:±|\+/-)\s*(\d+\.\d+)(?!\d)",
+                re.I,
+            )
+            scale_m = re.search(r"\b(\d+)\s*[-–—]\s*(\d+)\s*(?:point\s*)?(?:likert\s*)?scale\b", sent, re.I)
+            for mm in msd_re.finditer(sent):
+                m_s = mm.group(1) or mm.group(5)
+                sd_s = mm.group(2) or mm.group(6)
+                n_s = mm.group(3) or mm.group(4)
+                if not (m_s and sd_s and n_s):
+                    continue
+                m_v, sd_v, n_v = float(m_s), float(sd_s), int(n_s)
+                dm = len(m_s.split(".")[1])
+                ds = len(sd_s.split(".")[1])
+                if not (2 <= n_v <= 100):
+                    continue
+                sprite_flagged = False
+                if scale_m:
+                    s_lo, s_hi = int(scale_m.group(1)), int(scale_m.group(2))
+                    if s_hi > s_lo and (s_hi - s_lo) <= 100:
+                        bnds = _sprite_sd_bounds(m_v, n_v, s_lo, s_hi, dm=dm)
+                        if bnds is not None:
+                            status_sp, b_lo, b_hi = bnds
+                            if status_sp == "out_of_scale":
+                                sprite_flagged = True
+                                sprite_issues.append(
+                                    {
+                                        "file": rel,
+                                        "location": loc_tag,
+                                        "kind": "mean_out_of_scale",
+                                        "reported_mean": m_v,
+                                        "reported_sd": sd_v,
+                                        "n": n_v,
+                                        "scale": f"{s_lo}-{s_hi}",
+                                        "min_possible_sd": 0.0,
+                                        "max_possible_sd": 0.0,
+                                        "snippet": sent.strip()[:160],
+                                    }
+                                )
+                            elif status_sp == "ok":
+                                es = 0.5 * (10.0 ** -ds) + 1e-4
+                                if sd_v > b_hi + es or sd_v < b_lo - es:
+                                    sprite_flagged = True
+                                    sprite_issues.append(
+                                        {
+                                            "file": rel,
+                                            "location": loc_tag,
+                                            "kind": "sd_out_of_bounds",
+                                            "reported_mean": m_v,
+                                            "reported_sd": sd_v,
+                                            "n": n_v,
+                                            "scale": f"{s_lo}-{s_hi}",
+                                            "min_possible_sd": round(b_lo, 3),
+                                            "max_possible_sd": round(b_hi, 3),
+                                            "snippet": sent.strip()[:160],
+                                        }
+                                    )
+                if not sprite_flagged and dm >= 2 and ds >= 2 and not _grimmer_possible(m_v, sd_v, n_v, dm=dm, ds=ds):
+                    grimmer_issues.append(
+                        {
+                            "file": rel,
+                            "location": loc_tag,
+                            "reported_mean": m_v,
+                            "reported_sd": sd_v,
+                            "n": n_v,
+                            "snippet": sent.strip()[:160],
+                        }
+                    )
+
+    if source_tag:
+        for st in stat_issues:
+            st["location"] = loc_tag
+    return stat_issues, grim_issues, grimmer_issues, sprite_issues
+
+
+def _scan_statcheck_and_grim(text: str, rel: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Backward-compatible wrapper returning (statcheck_issues, grim_issues)."""
+    st, gr, _, _ = _scan_statcheck_grim_grimmer_sprite(text, rel)
+    return st, gr
 
 
 def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2036,6 +2977,12 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
     ligature_issues: list[dict[str, Any]] = []
     statcheck_inconsistencies: list[dict[str, Any]] = []
     grim_inconsistencies: list[dict[str, Any]] = []
+    grimmer_inconsistencies: list[dict[str, Any]] = []
+    sprite_inconsistencies: list[dict[str, Any]] = []
+    accession_format_errors: list[dict[str, Any]] = []
+    primer_iupac_errors: list[dict[str, Any]] = []
+    cell_line_watchlist_hits: list[dict[str, Any]] = []
+    logrank_claims: list[dict[str, Any]] = []
     read_errors: list[str] = []
 
     url_re = re.compile(r"https?://[^\s<>\"'\)\]]+")
@@ -2072,9 +3019,18 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
                     if re.search(r"\b(in ammatory|e ects|di erences|speci c|signi cant)\b", txt):
                         ligature_issues.append({"file": rel, "page": pno + 1})
                 doc.close()
-                st_i, gr_i = _scan_statcheck_and_grim("\n".join(pdf_texts), rel)
-                statcheck_inconsistencies.extend(st_i)
-                grim_inconsistencies.extend(gr_i)
+                for p_idx, p_txt in enumerate(pdf_texts, 1):
+                    p_tag = f"p.{p_idx}"
+                    st_i, gr_i, gmr_i, spr_i = _scan_statcheck_grim_grimmer_sprite(p_txt, rel, source_tag=p_tag)
+                    statcheck_inconsistencies.extend(st_i)
+                    grim_inconsistencies.extend(gr_i)
+                    grimmer_inconsistencies.extend(gmr_i)
+                    sprite_inconsistencies.extend(spr_i)
+                    ac_e, pr_e, cl_h = _scan_identifiers_and_reagents(p_txt, rel, source_tag=p_tag)
+                    accession_format_errors.extend(ac_e)
+                    primer_iupac_errors.extend(pr_e)
+                    cell_line_watchlist_hits.extend(cl_h)
+                    logrank_claims.extend(_extract_manuscript_logrank_claims(p_txt, rel))
                 docs_summary.append(
                     {
                         "file": rel,
@@ -2099,13 +3055,34 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
                 continue
             try:
                 d = py_docx.Document(fp)
-                para_texts = [p.text for p in d.paragraphs if p.text.strip()]
-                full_text = "\n".join(para_texts)
+                para_texts, table_entries = _extract_docx_all_text(d)
+                full_para_text = "\n".join(para_texts)
+                full_table_text = "\n".join(txt for _, txt in table_entries)
+                full_text = full_para_text + ("\n" + full_table_text if full_table_text else "")
                 for m in url_re.findall(full_text):
                     urls_found.append({"file": rel, "page": None, "url": m})
-                st_i, gr_i = _scan_statcheck_and_grim(full_text, rel)
+                # Scan BOTH paragraphs AND Word tables with precise table row/cell provenance! (fixes P1 #4)
+                st_i, gr_i, gmr_i, spr_i = _scan_statcheck_grim_grimmer_sprite(full_para_text, rel)
                 statcheck_inconsistencies.extend(st_i)
                 grim_inconsistencies.extend(gr_i)
+                grimmer_inconsistencies.extend(gmr_i)
+                sprite_inconsistencies.extend(spr_i)
+                ac_e, pr_e, cl_h = _scan_identifiers_and_reagents(full_para_text, rel)
+                accession_format_errors.extend(ac_e)
+                primer_iupac_errors.extend(pr_e)
+                cell_line_watchlist_hits.extend(cl_h)
+                logrank_claims.extend(_extract_manuscript_logrank_claims(full_para_text, rel))
+                for t_loc, t_txt in table_entries:
+                    tst_i, tgr_i, tgmr_i, tspr_i = _scan_statcheck_grim_grimmer_sprite(t_txt, rel, source_tag=t_loc)
+                    statcheck_inconsistencies.extend(tst_i)
+                    grim_inconsistencies.extend(tgr_i)
+                    grimmer_inconsistencies.extend(tgmr_i)
+                    sprite_inconsistencies.extend(tspr_i)
+                    tac_e, tpr_e, tcl_h = _scan_identifiers_and_reagents(t_txt, rel, source_tag=t_loc)
+                    accession_format_errors.extend(tac_e)
+                    primer_iupac_errors.extend(tpr_e)
+                    cell_line_watchlist_hits.extend(tcl_h)
+                    logrank_claims.extend(_extract_manuscript_logrank_claims(t_txt, rel))
                 docs_summary.append(
                     {
                         "file": rel,
@@ -2164,8 +3141,21 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "urls": clean_urls[:40],
         "ole_limitations": ole_limitations,
         "ligature_issues": ligature_issues[:20],
+        "statcheck_inconsistencies_total": len(statcheck_inconsistencies),
         "statcheck_inconsistencies": statcheck_inconsistencies[:30],
+        "grim_inconsistencies_total": len(grim_inconsistencies),
         "grim_inconsistencies": grim_inconsistencies[:20],
+        "grimmer_inconsistencies_total": len(grimmer_inconsistencies),
+        "grimmer_inconsistencies": grimmer_inconsistencies[:20],
+        "sprite_inconsistencies_total": len(sprite_inconsistencies),
+        "sprite_inconsistencies": sprite_inconsistencies[:20],
+        "accession_format_errors_total": len(accession_format_errors),
+        "accession_format_errors": accession_format_errors[:30],
+        "primer_iupac_errors_total": len(primer_iupac_errors),
+        "primer_iupac_errors": primer_iupac_errors[:30],
+        "cell_line_watchlist_hits_total": len(cell_line_watchlist_hits),
+        "cell_line_watchlist_hits": cell_line_watchlist_hits[:30],
+        "logrank_claims": logrank_claims,
         "read_errors": read_errors,
     }
 
@@ -2407,6 +3397,60 @@ def cmd_scan(args: argparse.Namespace) -> int:
     documents = _scan_documents(entries)
     code = _scan_code_files(entries)
 
+    # Cross-check manuscript-reported log-rank P values against recomputed Mantel-Cox P values (strict unique figure pairing & precision-aware tolerance!)
+    logrank_p_mismatches: list[dict[str, Any]] = []
+    surv_results = tabular.get("survival_logrank_results") or []
+    for cl in documents.get("logrank_claims") or []:
+        fk_p = cl.get("figure_key", "UNGROUPED")
+        fk_b = cl.get("figure_base", "UNGROUPED")
+        matched_surv = None
+        if fk_p != "UNGROUPED":
+            exact_cands = [s for s in surv_results if s.get("figure_key") == fk_p]
+            if len(exact_cands) == 1:
+                matched_surv = exact_cands[0]
+            elif len(exact_cands) > 1:
+                continue  # Ambiguous duplicate figure sheets; do not guess by sheet order!
+        if matched_surv is None and fk_b != "UNGROUPED":
+            base_cands = [s for s in surv_results if s.get("figure_base") == fk_b]
+            if len(base_cands) == 1 and (fk_p == "UNGROUPED" or base_cands[0].get("figure_key") == fk_b):
+                matched_surv = base_cands[0]
+        if matched_surv is None and fk_p == "UNGROUPED" and fk_b == "UNGROUPED" and len(surv_results) == 1:
+            matched_surv = surv_results[0]
+        if matched_surv is None:
+            continue
+        p_rep = float(cl["reported_p"])
+        p_dec = int(cl.get("reported_p_dec", 4))
+        p_calc = float(matched_surv["logrank_p"])
+        op = cl.get("op", "=")
+        mismatch = False
+        if op == "=":
+            p_half = 0.5 * (10.0 ** -min(p_dec, 6))
+            # Allow rounding half-width + modest relative margin (50%, i.e. 2x) for continuity-corrected vs asymptotic log-rank,
+            # while ALWAYS flagging threshold-crossing (0.05) or >=2x contradictions (never hides small-P errors)!
+            tol_eq = max(p_half, 0.50 * max(p_rep, p_calc))
+            crossed_05 = (p_rep < 0.05 < p_calc) or (p_calc < 0.05 < p_rep)
+            if abs(p_rep - p_calc) > tol_eq or (crossed_05 and abs(p_rep - p_calc) > max(p_half, 0.005)):
+                mismatch = True
+        elif op in ("<", "≤") and p_calc > p_rep * 1.15 + 1e-9:
+            mismatch = True
+        elif op in (">", "≥") and p_calc < p_rep / 1.15 - 1e-9:
+            mismatch = True
+        if mismatch:
+            logrank_p_mismatches.append(
+                {
+                    "manuscript_file": cl["file"],
+                    "source_file": matched_surv["file"],
+                    "sheet": matched_surv["sheet"],
+                    "figure": fk_p if fk_p != "UNGROUPED" else matched_surv["figure_key"],
+                    "reported_op": op,
+                    "reported_p": p_rep,
+                    "recomputed_logrank_p": p_calc,
+                    "snippet": cl.get("snippet", ""),
+                }
+            )
+    documents["logrank_p_mismatches_total"] = len(logrank_p_mismatches)
+    documents["logrank_p_mismatches"] = logrank_p_mismatches[:20]
+
     # P0-5 & N-P0-2 FIX:
     # - Readable script syntax errors stay in code["syntax_errors"] (NEVER in read_errors).
     # - Non-blocking unsupported scientific formats (blocking=False) stay in coverage_warnings to prevent GO,
@@ -2419,7 +3463,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     cur_mfp = manifest.get("manifest_fingerprint") or _manifest_fingerprint(entries)
     cur_rev = int(manifest.get("manifest_revision", 0))
     summary = {
-        "schema_version": "3.0",
+        "schema_version": "3.2",
+        "detector_version": "pr2-sota-v1",
         "run_id": manifest.get("run_id", ""),
         "manifest_fingerprint": cur_mfp,
         "manifest_revision": cur_rev,
@@ -2455,12 +3500,23 @@ def cmd_scan(args: argparse.Namespace) -> int:
                     "ambiguous_p_fdr_pairs": len(tabular["ambiguous_p_fdr_pairs"]),
                     "summary_recompute_mismatches": len(tabular["summary_recompute_mismatches"]),
                     "constant_ratio_pairs": len(tabular["constant_ratio_pairs"]),
-                    "factor100_suspects": len(tabular["factor100_suspects"]),
+                    "factor100_suspects": tabular.get("factor100_suspects_total", len(tabular["factor100_suspects"])),
+                    "survival_domain_errors": tabular.get("survival_domain_errors_total", 0),
+                    "percent_closure_errors": tabular.get("percent_closure_errors_total", 0),
+                    "qpcr_ddct_errors": tabular.get("qpcr_ddct_errors_total", 0),
+                    "wb_ratio_errors": tabular.get("wb_ratio_errors_total", 0),
+                    "sd_sem_errors": tabular.get("sd_sem_errors_total", 0),
                     "consecutive_duplicates": len(tabular["consecutive_duplicates"]),
                     "cross_sheet_exact_duplicates": tabular["cross_sheet_exact_duplicates_total"],
                     "documents": documents["document_count"],
-                    "statcheck_inconsistencies": len(documents["statcheck_inconsistencies"]),
-                    "grim_inconsistencies": len(documents["grim_inconsistencies"]),
+                    "statcheck_inconsistencies": documents.get("statcheck_inconsistencies_total", len(documents["statcheck_inconsistencies"])),
+                    "grim_inconsistencies": documents.get("grim_inconsistencies_total", len(documents["grim_inconsistencies"])),
+                    "grimmer_inconsistencies": documents.get("grimmer_inconsistencies_total", 0),
+                    "sprite_inconsistencies": documents.get("sprite_inconsistencies_total", 0),
+                    "logrank_p_mismatches": documents.get("logrank_p_mismatches_total", 0),
+                    "accession_format_errors": documents.get("accession_format_errors_total", 0) + tabular.get("table_accession_errors_total", 0),
+                    "primer_iupac_errors": documents.get("primer_iupac_errors_total", 0) + tabular.get("table_primer_errors_total", 0),
+                    "cell_line_watchlist_hits": documents.get("cell_line_watchlist_hits_total", 0) + tabular.get("table_cell_line_hits_total", 0),
                     "ole_limitations": len(documents["ole_limitations"]),
                     "code_files": code["code_file_count"],
                     "code_overwrite_suspects": len(code["overwrite_suspects"]),
@@ -3301,7 +4357,8 @@ def cmd_figures(args: argparse.Namespace) -> int:
                 import docx as py_docx
 
                 d = py_docx.Document(fp)
-                doc_text = "\n".join(p.text for p in d.paragraphs if p.text.strip())
+                p_txts, t_ents = _extract_docx_all_text(d)
+                doc_text = "\n".join(p_txts + [txt for _, txt in t_ents])
                 for fk, ns in _extract_fig_n_map(doc_text).items():
                     docx_n_by_fig[fk].update(ns)
             except Exception:
@@ -4355,8 +5412,13 @@ def _collect_unaddressed_deterministic_hits(
     cur_mfp = str(manifest.get("manifest_fingerprint") or "")
     cur_rev = int(manifest.get("manifest_revision", 0))
 
-    # Build normalized per-record text blobs (finding records + retracted_note strings)
-    evidence_records: list[str] = []
+    # Build normalized per-record text blobs with source kind ('finding' vs 'retraction') so bare keyword-stuffing
+    # retraction strings without adjudication rationale can NEVER silently clear deterministic hits (fixes Round-2 P0!)
+    evidence_records: list[tuple[str, bool]] = []
+    _retract_rationale_re = re.compile(
+        r"(?:撤回|核对|核实|误报|并非|合理|正常|单尾|不同检验族|允许|已确认|说明|原因|解释|非错误|retract|verif|explain|reason|valid|false\s+positive|intentional|expected|one[\s-]*tailed|legitimate|confirmed|benign)",
+        re.I,
+    )
     for f in findings or []:
         if isinstance(f, dict):
             blob = " ".join(
@@ -4364,11 +5426,11 @@ def _collect_unaddressed_deterministic_hits(
                 for k in ("category", "location", "original_value", "description", "evidence", "suggestion")
             ).lower()
             if blob.strip():
-                evidence_records.append(blob)
+                evidence_records.append((blob, True))
     for rn in retracted_notes or []:
         s = str(rn or "").strip().lower()
-        if s:
-            evidence_records.append(s)
+        if s and _retract_rationale_re.search(s):
+            evidence_records.append((s, False))
 
     _all_rel = [str(e.get("rel_path") or "").lower() for e in manifest.get("files", [])]
     _prefixes = sorted(
@@ -4391,8 +5453,17 @@ def _collect_unaddressed_deterministic_hits(
         return s
 
     def _bounded(tok: str, rec: str) -> bool:
-        """Exact token boundary check (prevents 'A.xlsx' matching 'DEG_A.xlsx', 'M1' matching 'M12', 'x' matching 'axis')."""
+        """Exact token boundary check (prevents 'A.xlsx' matching 'DEG_A.xlsx', 'C100' matching 'C1000', 'grim' matching 'grimmer')."""
         return re.search(r"(?<![a-z0-9_.\-/])" + re.escape(tok) + r"(?![a-z0-9_\-]|\.[a-z0-9])", rec) is not None
+
+    def _match_tok(tok: str, body: str) -> bool:
+        t = tok.lower().strip()
+        if not t:
+            return False
+        # Use strict token boundaries for ALL ASCII-alphanumeric tokens so 'grim' never matches 'grimmer' and 'c100' never matches 'c1000'!
+        if re.fullmatch(r"[a-z0-9_.\-]+", t):
+            return _bounded(t, body)
+        return t in body
 
     def _strip_names(rec: str) -> str:
         """Strip manifest filenames before matching hit-kind keywords so 'DEG_FDR.xlsx' / 'Mean_table.xlsx' never self-clear!"""
@@ -4406,26 +5477,30 @@ def _collect_unaddressed_deterministic_hits(
         kind_tokens: list[str],
         unit: str = "",
         siblings: list[str] | None = None,
+        required_tokens: list[str] | None = None,
+        second_id_tokens: list[str] | None = None,
     ) -> bool:
-        """A hit is accounted ONLY if a single finding/retraction matches BOTH an exact-boundary identity token
-        (file/sample, supporting absolute paths under root_dir/mirror_dir) AND a specific hit-kind token outside
-        stripped filenames, AND does not restrict itself to a different sibling unit (sheet/sample)!"""
+        """A hit is accounted ONLY if ONE single finding/reasoned-retraction record simultaneously matches:
+        - exact-boundary file/identity token (and optional second_id_tokens for cross-file checks like log-rank),
+        - specific bounded detector kind token outside stripped filenames,
+        - EVERY required specificity token (e.g. sheet + coord, or offending accession/cell-line value),
+        - AND does not restrict itself to a different sibling unit (sheet/coord/location/sample)!"""
         clean_ids = [t.lower() for t in id_tokens if t and len(t.strip()) >= 2]
+        clean_ids2 = [t.lower() for t in (second_id_tokens or []) if t and len(t.strip()) >= 2]
         clean_kinds = [t.lower() for t in kind_tokens if t]
-        for raw_rec in evidence_records:
+        clean_reqs = [t.lower() for t in (required_tokens or []) if t and t.strip()]
+        for raw_rec, _is_finding in evidence_records:
             rec = _normalize_rec_paths(raw_rec)
-            has_id = any(_bounded(tok, rec) for tok in clean_ids)
-            if not has_id:
+            if not any(_bounded(tok, rec) for tok in clean_ids):
+                continue
+            if clean_ids2 and not any(_bounded(tok, rec) for tok in clean_ids2):
                 continue
             body = _strip_names(rec)
-            has_kind = any(
-                (_bounded(tok, body) if re.fullmatch(r"[a-z0-9_.]+", tok) and len(tok) <= 3 else tok in body)
-                for tok in clean_kinds
-            )
-            if not has_kind:
+            if not any(_match_tok(tok, body) for tok in clean_kinds):
                 continue
-            # If the record explicitly names sibling units (e.g. sheet 'Up' or sample 'M2'), only clear those named units!
-            named = [u for u in (siblings or []) if u and _bounded(u.lower(), body)]
+            if clean_reqs and not all(_match_tok(req, body) for req in clean_reqs):
+                continue
+            named = [u for u in (siblings or []) if u and _match_tok(u.lower(), body)]
             if named and unit and unit not in named:
                 continue
             return True
@@ -4450,6 +5525,8 @@ def _collect_unaddressed_deterministic_hits(
         except Exception:
             return None
         if not isinstance(d, dict):
+            return None
+        if fname == "scan_summary.json" and (str(d.get("schema_version") or "") < "3.2" or not d.get("detector_version")):
             return None
         if run_id and d.get("run_id") != run_id:
             return None
@@ -4508,16 +5585,159 @@ def _collect_unaddressed_deterministic_hits(
                 unaddressed.append(f"确定性扫描未处置命中：{fn} / {sh_nm} {coord} 存在疑似 ×100/÷100 百分比量纲异常（原值={item.get('value')}）")
         if f100_tab_total > len(f100_tab_list):
             unaddressed.append(f"确定性扫描命中截断提醒：百分比 ×100/÷100 量纲异常共 {f100_tab_total} 项（仅展示前 {len(f100_tab_list)} 项），存在未完整展示的异常项")
+
+        # PR 2 hardened per-hit accounting: ONE single record must match file + sheet + bounded coord/value + bounded detector kind! (fixes Round-2 P0!)
+        surv_errs = tab.get("survival_domain_errors") or []
+        surv_total = int(tab.get("survival_domain_errors_total") or len(surv_errs))
+        for se in surv_errs:
+            fn, sh_nm, coord = str(se.get("file") or ""), str(se.get("sheet") or ""), str(se.get("coord") or "")
+            reqs = [x for x in (sh_nm, coord) if x]
+            if not _is_accounted(_file_tokens(fn), ["event", "生存", "负", "survival", "day", "censored"], required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{fn} / {sh_nm} {coord} 存在生存数据域值异常（{se.get('detail', '')}）")
+        if surv_total > len(surv_errs):
+            unaddressed.append(f"确定性扫描命中截断提醒：生存数据域值异常共 {surv_total} 项（仅展示前 {len(surv_errs)} 项）")
+
+        pc_errs = tab.get("percent_closure_errors") or []
+        pc_total = int(tab.get("percent_closure_errors_total") or len(pc_errs))
+        for pc in pc_errs:
+            fn, sh_nm, coord = str(pc.get("file") or ""), str(pc.get("sheet") or ""), str(pc.get("coord") or "")
+            row_tok = str(pc.get("row") or "")
+            reqs = [x for x in (sh_nm,) if x]
+            row_sibs = [str(x.get("coord") or "") for x in pc_errs if x.get("file") == fn and x.get("sheet") == sh_nm and x.get("coord")]
+            if len(row_sibs) > 1 and coord:
+                reqs.append(coord)
+            elif row_tok:
+                # At minimum match either coord ('Row 5') or sum_pct when unique
+                pass
+            if not _is_accounted(_file_tokens(fn), ["100%", "合计", "总和", "closure", "流式", "百分比"], coord, row_sibs, required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{fn} / {sh_nm} {coord} 百分比合计偏离 100%（合计={pc.get('sum_pct')}%）")
+        if pc_total > len(pc_errs):
+            unaddressed.append(f"确定性扫描命中截断提醒：百分比闭合异常共 {pc_total} 项（仅展示前 {len(pc_errs)} 项）")
+
+        qp_errs = tab.get("qpcr_ddct_errors") or []
+        qp_total = int(tab.get("qpcr_ddct_errors_total") or len(qp_errs))
+        for qp in qp_errs:
+            fn, sh_nm, coord = str(qp.get("file") or ""), str(qp.get("sheet") or ""), str(qp.get("coord") or "")
+            reqs = [x for x in (sh_nm, coord) if x]
+            if not _is_accounted(_file_tokens(fn), ["ddct", "qpcr", "2^-", "fold", "方向", "ΔΔct"], required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{fn} / {sh_nm} {coord} qPCR 2^-ΔΔCt 数值/方向异常（原值={qp.get('reported_fc')}, 应为={qp.get('expected_2_neg_ddct')}）")
+        if qp_total > len(qp_errs):
+            unaddressed.append(f"确定性扫描命中截断提醒：qPCR 2^-ΔΔCt 异常共 {qp_total} 项（仅展示前 {len(qp_errs)} 项）")
+
+        wb_errs = tab.get("wb_ratio_errors") or []
+        wb_total = int(tab.get("wb_ratio_errors_total") or len(wb_errs))
+        for wr in wb_errs:
+            fn, sh_nm, coord = str(wr.get("file") or ""), str(wr.get("sheet") or ""), str(wr.get("coord") or "")
+            reqs = [x for x in (sh_nm, coord) if x]
+            if not _is_accounted(_file_tokens(fn), ["比值", "ratio", "灰度", "wb", "actin", "gapdh"], required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{fn} / {sh_nm} {coord} 灰度比值（{wr.get('ratio_col')}）与原始列不符（原值={wr.get('reported_ratio')}, 应为={wr.get('expected_ratio')}）")
+        if wb_total > len(wb_errs):
+            unaddressed.append(f"确定性扫描命中截断提醒：灰度比值异常共 {wb_total} 项（仅展示前 {len(wb_errs)} 项）")
+
+        sd_errs = tab.get("sd_sem_errors") or []
+        sd_total = int(tab.get("sd_sem_errors_total") or len(sd_errs))
+        for sd_e in sd_errs:
+            fn, sh_nm, coord = str(sd_e.get("file") or ""), str(sd_e.get("sheet") or ""), str(sd_e.get("coord") or "")
+            reqs = [x for x in (sh_nm, coord) if x]
+            if not _is_accounted(_file_tokens(fn), ["sd", "sem", "标准差", "标准误"], required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{fn} / {sh_nm} {coord} 存在 {sd_e.get('kind')}（原值={sd_e.get('reported_value')}, SD={sd_e.get('recomputed_sd')}, SEM={sd_e.get('recomputed_sem')}）")
+        if sd_total > len(sd_errs):
+            unaddressed.append(f"确定性扫描命中截断提醒：SD/SEM 偏差共 {sd_total} 项（仅展示前 {len(sd_errs)} 项）")
+
         docs = scan.get("documents") or {}
-        for st in docs.get("statcheck_inconsistencies") or []:
+        st_list = docs.get("statcheck_inconsistencies") or []
+        for st in st_list:
             fn = str(st.get("file") or "")
             snip = str(st.get("snippet") or "")
-            if not _is_accounted(_file_tokens(fn), ["statcheck", "t(", "f(", "χ2", "chi2", "r(", "p值", "p =", "p=", snip[:24].lower()]):
-                unaddressed.append(f"确定性扫描未处置命中：{fn} 存在 StatCheck 统计检验 P 值不一致（{snip}）")
-        for gr in docs.get("grim_inconsistencies") or []:
+            loc_raw = str(st.get("location") or "")
+            # Extract sub-location tag like 'Table 1 R2' or 'p.2' when present so Table 1 R1 NEVER clears Table 1 R2!
+            m_tag = re.search(r"\(([^)]+)\)\s*$", loc_raw)
+            sub_loc = m_tag.group(1) if m_tag else ""
+            reqs = [sub_loc] if sub_loc else []
+            if not _is_accounted(_file_tokens(fn), ["statcheck", "t(", "f(", "χ2", "chi2", "r(", "p值", "p =", "p=", snip[:24].lower()], required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{loc_raw or fn} 存在 StatCheck 统计检验 P 值不一致（{snip}）")
+        if int(docs.get("statcheck_inconsistencies_total") or len(st_list)) > len(st_list):
+            unaddressed.append("确定性扫描命中截断提醒：StatCheck 命中存在未完整展示项")
+
+        grim_list = docs.get("grim_inconsistencies") or []
+        for gr in grim_list:
             fn = str(gr.get("file") or "")
-            if not _is_accounted(_file_tokens(fn), ["grim", str(gr.get("reported_mean") or ""), "整数均值"]):
-                unaddressed.append(f"确定性扫描未处置命中：{fn} 存在 GRIM 整数均值不可能值（mean={gr.get('reported_mean')}, n={gr.get('n')}）")
+            m_val = str(gr.get("reported_mean") or "")
+            if not _is_accounted(_file_tokens(fn), ["grim", "整数均值"], required_tokens=[m_val] if len(grim_list) > 1 and m_val else []):
+                unaddressed.append(f"确定性扫描未处置命中：{gr.get('location') or fn} 存在 GRIM 整数均值不可能值（mean={m_val}, n={gr.get('n')}）")
+        if int(docs.get("grim_inconsistencies_total") or len(grim_list)) > len(grim_list):
+            unaddressed.append("确定性扫描命中截断提醒：GRIM 命中存在未完整展示项")
+
+        gmr_list = docs.get("grimmer_inconsistencies") or []
+        for gmr in gmr_list:
+            fn = str(gmr.get("file") or "")
+            sd_val = str(gmr.get("reported_sd") or "")
+            if not _is_accounted(_file_tokens(fn), ["grimmer", "整数标准差"], required_tokens=[sd_val] if sd_val else []):
+                unaddressed.append(f"确定性扫描未处置命中：{gmr.get('location') or fn} 存在 GRIMMER 整数均值/SD 不可能组合（{gmr.get('reported_mean')}±{sd_val}, n={gmr.get('n')}）")
+        if int(docs.get("grimmer_inconsistencies_total") or len(gmr_list)) > len(gmr_list):
+            unaddressed.append("确定性扫描命中截断提醒：GRIMMER 命中存在未完整展示项")
+
+        spr_list = docs.get("sprite_inconsistencies") or []
+        for spr in spr_list:
+            fn = str(spr.get("file") or "")
+            sd_val = str(spr.get("reported_sd") or "")
+            m_val = str(spr.get("reported_mean") or "")
+            req_t = [m_val] if spr.get("kind") == "mean_out_of_scale" else ([sd_val] if sd_val else [])
+            if not _is_accounted(_file_tokens(fn), ["sprite", "量表上限", "量表越界", "sd超界"], required_tokens=req_t):
+                unaddressed.append(f"确定性扫描未处置命中：{spr.get('location') or fn} 存在 SPRITE 量表越界（{m_val}±{sd_val}, 量表 {spr.get('scale')}）")
+        if int(docs.get("sprite_inconsistencies_total") or len(spr_list)) > len(spr_list):
+            unaddressed.append("确定性扫描命中截断提醒：SPRITE 命中存在未完整展示项")
+
+        lrm_list = docs.get("logrank_p_mismatches") or []
+        for lrm in lrm_list:
+            fn = str(lrm.get("manuscript_file") or "")
+            sfn = str(lrm.get("source_file") or "")
+            sh_nm = str(lrm.get("sheet") or "")
+            if not _is_accounted(
+                _file_tokens(fn),
+                ["log-rank", "logrank", "生存"],
+                second_id_tokens=_file_tokens(sfn),
+                required_tokens=[sh_nm] if sh_nm else [],
+            ):
+                unaddressed.append(f"确定性扫描未处置命中：{fn} 与 {sfn}（{sh_nm}）的 log-rank P 值不符（正文={lrm.get('reported_p')}, 重算={lrm.get('recomputed_logrank_p')}）")
+        if int(docs.get("logrank_p_mismatches_total") or len(lrm_list)) > len(lrm_list):
+            unaddressed.append("确定性扫描命中截断提醒：log-rank P 值不一致存在未完整展示项")
+
+        doc_acc = docs.get("accession_format_errors") or []
+        tab_acc = tab.get("table_accession_errors") or []
+        for ae in list(doc_acc) + list(tab_acc):
+            fn = str(ae.get("file") or "")
+            val = str(ae.get("value") or "")
+            k_nm = str(ae.get("kind") or "").lower()
+            # MUST cite exact offending accession value + matching kind so 'RRID' NEVER clears 'GEO' or 'NCT'!
+            if not _is_accounted(_file_tokens(fn), [k_nm, "登录号", "注册号", "rrid", "格式"], required_tokens=[val] if val else []):
+                unaddressed.append(f"确定性扫描未处置命中：{ae.get('location') or fn} 存在 {ae.get('kind')} 格式异常（{val}：{ae.get('reason')}）")
+        if int(docs.get("accession_format_errors_total") or len(doc_acc)) > len(doc_acc) or int(tab.get("table_accession_errors_total") or len(tab_acc)) > len(tab_acc):
+            unaddressed.append("确定性扫描命中截断提醒：登录号/RRID 格式异常存在未完整展示项")
+
+        doc_pr = docs.get("primer_iupac_errors") or []
+        tab_pr = tab.get("table_primer_errors") or []
+        for pe in list(doc_pr) + list(tab_pr):
+            fn = str(pe.get("file") or "")
+            seq_s = str(pe.get("sequence") or "")
+            m_tag = re.search(r"\(([^)]+)\)\s*$", str(pe.get("location") or ""))
+            reqs = [m_tag.group(1)] if m_tag else ([seq_s[:16]] if len(doc_pr) + len(tab_pr) > 1 and seq_s else [])
+            if not _is_accounted(_file_tokens(fn), ["primer", "引物", "碱基", "iupac"], required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{pe.get('location') or fn} 存在引物/寡核苷酸非法碱基（{seq_s}，非法字符={pe.get('invalid_chars')}）")
+        if int(docs.get("primer_iupac_errors_total") or len(doc_pr)) > len(doc_pr) or int(tab.get("table_primer_errors_total") or len(tab_pr)) > len(tab_pr):
+            unaddressed.append("确定性扫描命中截断提醒：引物非法碱基异常存在未完整展示项")
+
+        doc_cl = docs.get("cell_line_watchlist_hits") or []
+        tab_cl = tab.get("table_cell_line_hits") or []
+        for cl in list(doc_cl) + list(tab_cl):
+            fn = str(cl.get("file") or "")
+            cl_name = str(cl.get("cell_line") or "")
+            m_tag = re.search(r"\(([^)]+)\)\s*$", str(cl.get("location") or ""))
+            reqs = [cl_name] + ([m_tag.group(1)] if m_tag and len(doc_cl) + len(tab_cl) > 1 else [])
+            if not _is_accounted(_file_tokens(fn), ["细胞系", "cell line", "iclac", "hela", "污染", "不可核实"], required_tokens=reqs):
+                unaddressed.append(f"确定性扫描未处置命中：{cl.get('location') or fn} 检出问题/错配细胞系 {cl_name}（{cl.get('note')}）")
+        if int(docs.get("cell_line_watchlist_hits_total") or len(doc_cl)) > len(doc_cl) or int(tab.get("table_cell_line_hits_total") or len(tab_cl)) > len(tab_cl):
+            unaddressed.append("确定性扫描命中截断提醒：问题细胞系命中存在未完整展示项")
         code = scan.get("code") or {}
         for se in code.get("syntax_errors") or []:
             fn = str(se.get("file") or "")
@@ -4710,14 +5930,14 @@ def _build_coverage_disclosure(
     tab = scan_data.get("tabular") or {}
     wb_cnt = int(tab.get("workbook_count") or 0)
     if wb_cnt > 0:
-        checked.append(f"表格数值扫描（已扫 {wb_cnt} 份表：FDR<P、均值重算、双向 ×100 量纲、异常空值/公式错误）")
+        checked.append(f"表格数值与湿实验规则扫描（已扫 {wb_cnt} 份表：FDR<P、均值/SD/SEM 重算、双向 ×100、生存域/log-rank、流式 100% 闭合、qPCR 2^-ΔΔCt、WB 灰度比）")
     else:
         not_applicable.append("表格数值扫描（本包未含可解析表格文件）")
 
     docs = scan_data.get("documents") or {}
-    doc_cnt = int(docs.get("doc_count") or 0)
+    doc_cnt = int(docs.get("document_count") or 0)
     if doc_cnt > 0:
-        checked.append(f"正文统计一致性扫描（已扫 {doc_cnt} 份文档：StatCheck t/F/χ²/r 与整数均值 GRIM）")
+        checked.append(f"文稿正文及 Word 表格扫描（已扫 {doc_cnt} 份文档：StatCheck t/F/χ²/r、GRIM/GRIMMER/SPRITE、log-rank 复核、GEO/NCT/RRID/引物/问题细胞系核验）")
     else:
         not_applicable.append("正文统计一致性扫描（本包未含 Word/PDF 文稿）")
 
@@ -4857,6 +6077,9 @@ def _collect_deterministic_coverage_incomplete(
             continue
         if not isinstance(d, dict):
             blocking_reasons.append(f"{label} 产物 JSON 结构无效")
+            continue
+        if fname == "scan_summary.json" and (str(d.get("schema_version") or "") < "3.2" or not d.get("detector_version")):
+            blocking_reasons.append(f"scan 产物检测器版本过旧（schema_version={d.get('schema_version')!r}），请重跑 scan 以启用完整 PR 2 检测器")
             continue
         if run_id and d.get("run_id") != run_id:
             blocking_reasons.append(f"{label} 产物 run_id 不一致（{d.get('run_id')!r} != {run_id!r}）")
