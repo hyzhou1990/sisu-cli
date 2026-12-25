@@ -1,0 +1,3008 @@
+#!/usr/bin/env python3
+"""Comprehensive regression & E2E test suite for SiSu /audit (all P0 & P1 gates).
+
+Covers:
+  - P0-01: Concurrent multi-session isolation, directory mutex, unrelated session cancel no-op
+  - P0-02: PreToolUse relative-path cwd resolution, shell chain block, truncated input, session-scoped pip guard
+  - P0-03: ensure-env installs FULL dependency set into fresh venv + post-install probe
+  - P0-04: Interrupt partial draft NEVER overwrites official solidification_bundle.json / latest-complete.json
+  - P0-05: Integrity breach blocks publish (staging only) and causes non-zero exit on export-report & unlock
+  - P0-06: save-checkpoint persists run-scoped checkpoint.json consumed by on_interrupt_export.py
+  - P1-01: Single-file input resolves sibling _audit_output_<stem> directory cleanly
+  - P1-02: recheck-diff re-hashes live files on disk + extracts author CSV annotations
+  - P1-04 / P1-16: Empty {} rejected, None rejected, unverified fallback separated, canonical IDs match across DOCX/CSV/JSON, math `2**x + 3**z` preserved
+  - P1-09: Multi-group P/FDR table produces zero cross-group false positives
+  - P1-10: Near-equal floats (1.234561 vs 1.234562) are NOT grouped as exact duplicates
+  - P1-11: Truncated CSV explicitly reports coverage_incomplete + coverage_warnings
+  - P1-12 / P1-13: Keyed lineage catches sample swaps; unkeyed multiset is 1-to-1; counts not capped at 40
+  - P1-14: File classification & figure key edge cases (raw/, Fig. 1.pdf, unprocessed_counts.csv, template.csv, processed 2/)
+  - P1-15: Same-basename PDFs produce distinct PNGs; panel-level n swaps caught; scientific P=1.2e-5 detected; WB PDF rendered
+"""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import docx
+import fitz
+import openpyxl
+from pptx import Presentation
+
+TOOLS_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = TOOLS_DIR.parent
+PAPER_AUDIT = TOOLS_DIR / "paper_audit.py"
+PRE_HOOK = ASSETS_DIR / "hooks" / "pre_tool_guard.py"
+POST_HOOK = ASSETS_DIR / "hooks" / "post_tool_verify.py"
+INT_HOOK = ASSETS_DIR / "hooks" / "on_interrupt_export.py"
+
+spec = importlib.util.spec_from_file_location("paper_audit", PAPER_AUDIT)
+assert spec and spec.loader
+pa = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pa)
+
+
+class TestPaperAuditRegressionGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.sisu_home = self.base / "fake_sisu_home"
+        (self.sisu_home / "tools" / "paper_audit").mkdir(parents=True)
+        (self.sisu_home / "tools" / "paper_audit" / "paper_audit.py").write_text(
+            PAPER_AUDIT.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        self.env = {**os.environ, "SISU_HOME": str(self.sisu_home)}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_tool(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(PAPER_AUDIT), *args],
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+
+    def _run_hook(self, script: Path, payload: dict) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(script)],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+
+    # ------------------------------------------------------------------
+    # P0-01 & P0-02: Multi-session isolation, mutex, session-scoped hooks
+    # ------------------------------------------------------------------
+    def test_p0_concurrent_locks_isolation_and_pre_hook(self) -> None:
+        dir_a = self.base / "paperA"
+        dir_b = self.base / "paperB"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        (dir_a / "a.csv").write_text("x,y\n1,2.3456\n", encoding="utf-8")
+        (dir_b / "b.csv").write_text("x,y\n1,3.4567\n", encoding="utf-8")
+
+        inv_a = json.loads(
+            self._run_tool("inventory", "--root", str(dir_a), "--run-id", "runA", "--session-id", "sessA").stdout
+        )
+        inv_b = json.loads(
+            self._run_tool("inventory", "--root", str(dir_b), "--run-id", "runB", "--session-id", "sessB").stdout
+        )
+        self.assertTrue(inv_a["ok"])
+        self.assertTrue(inv_b["ok"])
+
+        # Same-directory mutex rejects a concurrent run on paperA
+        dup_a = self._run_tool("inventory", "--root", str(dir_a), "--run-id", "runA2", "--session-id", "sessA2")
+        self.assertEqual(dup_a.returncode, 3)
+        self.assertFalse(json.loads(dup_a.stdout)["ok"])
+
+        # PreToolUse: relative write resolved via cwd inside locked paperA -> DENIED
+        r_rel = self._run_hook(
+            PRE_HOOK,
+            {"sessionId": "sessA", "cwd": str(dir_a), "toolName": "write_file", "toolInput": {"path": "a.csv"}},
+        )
+        self.assertEqual(r_rel.returncode, 2)
+        self.assertEqual(json.loads(r_rel.stdout)["decision"], "deny")
+
+        # PreToolUse: chained paper_audit.py && rm -> DENIED
+        r_chain = self._run_hook(
+            PRE_HOOK,
+            {
+                "sessionId": "sessA",
+                "cwd": str(dir_a),
+                "toolName": "run_terminal_command",
+                "toolInput": {"command": f"python3 paper_audit.py scan && rm -f {dir_a}/a.csv"},
+            },
+        )
+        self.assertEqual(r_chain.returncode, 2)
+
+        # PreToolUse: truncated input in owning audit session -> DENIED conservatively
+        r_trunc = self._run_hook(
+            PRE_HOOK,
+            {
+                "sessionId": "sessA",
+                "cwd": str(dir_a),
+                "toolName": "write_file",
+                "toolInputTruncated": True,
+                "toolInput": {},
+            },
+        )
+        self.assertEqual(r_trunc.returncode, 2)
+
+        # PreToolUse: bare pip install in owning sessA -> DENIED; in UNRELATED sessC -> ALLOWED!
+        r_pip_a = self._run_hook(
+            PRE_HOOK,
+            {"sessionId": "sessA", "cwd": "/tmp", "toolName": "run_terminal_command", "toolInput": {"command": "pip install foo"}},
+        )
+        self.assertEqual(r_pip_a.returncode, 2)
+        r_pip_c = self._run_hook(
+            PRE_HOOK,
+            {"sessionId": "sessC", "cwd": "/tmp", "toolName": "run_terminal_command", "toolInput": {"command": "pip install foo"}},
+        )
+        self.assertEqual(r_pip_c.returncode, 0)
+
+        # Unrelated sessionC cancelling does NOT touch runB's lock or create partial draft!
+        r_int_c = self._run_hook(INT_HOOK, {"event": "StopCancelled", "sessionId": "sessC", "cwd": "/tmp"})
+        self.assertEqual(r_int_c.returncode, 0)
+        self.assertTrue(Path(inv_b["lock_path"]).exists())
+        self.assertFalse((Path(inv_b["out_dir"]) / "solidification_bundle.partial.json").exists())
+
+        # Unlocking runA deletes ONLY runA's lock; runB's lock remains intact
+        r_unl_a = self._run_tool("unlock", "--run-id", "runA", "--manifest", inv_a["manifest_path"])
+        self.assertEqual(r_unl_a.returncode, 0)
+        self.assertFalse(Path(inv_a["lock_path"]).exists())
+        self.assertTrue(Path(inv_b["lock_path"]).exists())
+
+        # Clean up runB
+        self._run_tool("unlock", "--run-id", "runB", "--manifest", inv_b["manifest_path"])
+
+    # ------------------------------------------------------------------
+    # P0-03: ensure-env installs ALL deps in new venv + verifies imports
+    # ------------------------------------------------------------------
+    def test_p0_ensure_env_installs_full_deps_in_new_venv(self) -> None:
+        fake_venv = self.base / "new_venv"
+        fake_py = fake_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        captured_cmds: list[list[str]] = []
+
+        probe_calls = {"n": 0}
+
+        def fake_probe(py_bin: str) -> dict[str, bool]:
+            probe_calls["n"] += 1
+            if str(fake_py) in py_bin:
+                # Before pip install: fresh empty venv has NONE of the 6 modules; after pip install: all True
+                if not any("install" in c for c in captured_cmds):
+                    return {m: False for m in pa.REQUIRED_IMPORTS}
+                return {m: True for m in pa.REQUIRED_IMPORTS}
+            # System python has 4 modules, missing only xlrd & fitz
+            return {"openpyxl": True, "xlrd": False, "fitz": False, "docx": True, "scipy": True, "pptx": True}
+
+        def fake_run(cmd: list[str], **kwargs):
+            captured_cmds.append(cmd)
+            if "venv" in cmd:
+                fake_py.parent.mkdir(parents=True, exist_ok=True)
+                fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        args = mock.MagicMock(check_only=False, venv_dir=str(fake_venv))
+        buf = io.StringIO()
+        with (
+            mock.patch.object(pa, "_probe_python_imports", side_effect=fake_probe),
+            mock.patch.object(pa.subprocess, "run", side_effect=fake_run),
+            redirect_stdout(buf),
+        ):
+            rc = pa.cmd_ensure_env(args)
+
+        self.assertEqual(rc, 0, buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["bootstrapped"])
+        # Must install ALL 6 packages into the fresh venv, not just ["xlrd", "pymupdf"]!
+        self.assertEqual(set(out["installed"]), set(pa.REQUIRED_IMPORTS.values()))
+
+    # ------------------------------------------------------------------
+    # P0-04, P0-05, P0-06: Transactional export, integrity failure, interrupt isolation
+    # ------------------------------------------------------------------
+    def test_p0_integrity_gate_partial_isolation_and_checkpoint_recovery(self) -> None:
+        paper = self.base / "paper_tx"
+        paper.mkdir()
+        src_file = paper / "Source Data Fig 1.csv"
+        src_file.write_text("Sample,Val\nS1,12.3456\nS2,15.6789\n", encoding="utf-8")
+
+        # Round 1: clean complete run
+        inv1 = json.loads(
+            self._run_tool("inventory", "--root", str(paper), "--run-id", "run1", "--session-id", "sess1").stdout
+        )
+        self.assertEqual(self._run_tool("scan", "--manifest", inv1["manifest_path"]).returncode, 0)
+        out_dir = Path(inv1["out_dir"])
+        run1_dir = Path(inv1["run_dir"])
+
+        f1_src = self.base / "f1.json"
+        f1_src.write_text(
+            json.dumps(
+                {
+                    "run_id": "run1",
+                    "title": "Official Round 1",
+                    "audit_completed": True,
+                    "findings": [
+                        {
+                            "severity": "高",
+                            "verdict": "确认错误",
+                            "verification_status": "verified",
+                            "category": "公式核对",
+                            "location": "Source Data Fig 1.csv / B2",
+                            "original_value": "y = 2**x + 3**z",
+                            "description": "**公式** 与数值不符",
+                            "evidence": "复算 y = 2**x + 3**z 应为 17",
+                            "suggestion": "修正公式",
+                        },
+                        {
+                            "severity": "低",
+                            "verdict": "无法核实",
+                            "verification_status": "verified",
+                            "category": "原始图",
+                            "location": "Fig 1 / OLE",
+                            "original_value": "N/A",
+                            "description": "Prism OLE 无法解包",
+                            "evidence": "压缩嵌入对象",
+                            "suggestion": "补充原文件",
+                        },
+                    ],
+                    "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，发现明确错误或不一致", "note": "ok"}],
+                    "passed_controls": ["SHA-256 一致"],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # Save checkpoint + export official report
+        r_ckpt = self._run_tool("save-checkpoint", "--run-dir", str(run1_dir), "--run-id", "run1", "--phase", "Export", "--input", str(f1_src))
+        self.assertEqual(r_ckpt.returncode, 0)
+        r_exp1 = self._run_tool(
+            "export-report",
+            "--findings",
+            str(run1_dir / "checkpoint.json"),
+            "--manifest",
+            inv1["manifest_path"],
+            "--out-dir",
+            str(out_dir),
+            "--clean",
+        )
+        self.assertEqual(r_exp1.returncode, 0, r_exp1.stdout)
+        exp1 = json.loads(r_exp1.stdout)
+        self.assertTrue(exp1["published"])
+        self.assertTrue(exp1["integrity_ok"])
+
+        # Verify P1-16: canonical IDs identical across Bundle, CSV, and DOCX + math formula preserved!
+        bundle1 = json.loads((out_dir / "solidification_bundle.json").read_text(encoding="utf-8"))
+        self.assertEqual([f["id"] for f in bundle1["findings"]], ["A-01", "P-01"])
+        with (out_dir / "核查发现清单.csv").open("r", encoding="utf-8-sig") as fh:
+            csv_rows = list(csv.DictReader(fh))
+        self.assertEqual([r["疑点编号"] for r in csv_rows], ["A-01", "P-01"])
+        self.assertIn("2**x + 3**z", csv_rows[0]["原始数值或原文内容"])
+        self.assertIn("2**x + 3**z", csv_rows[0]["证据及独立计算过程"])
+        d1 = docx.Document(out_dir / "论文数据固化核查报告.docx")
+        all_docx_text = "\n".join(p.text for p in d1.paragraphs) + "\n" + "\n".join(
+            c.text for t in d1.tables for row in t.rows for c in row.cells
+        )
+        self.assertIn("2**x + 3**z", all_docx_text)
+        self.assertIn("A-01", all_docx_text)
+        self.assertIn("P-01", all_docx_text)
+        self.assertNotIn("**公式**", all_docx_text)
+
+        self.assertEqual(self._run_tool("unlock", "--run-id", "run1", "--manifest", inv1["manifest_path"]).returncode, 0)
+
+        # Round 2: Start run2, save Phase 2 checkpoint, then simulate StopCancelled -> MUST NOT overwrite official bundle!
+        inv2 = json.loads(
+            self._run_tool("inventory", "--root", str(paper), "--run-id", "run2", "--session-id", "sess2").stdout
+        )
+        run2_dir = Path(inv2["run_dir"])
+        p2_src = self.base / "p2.json"
+        p2_src.write_text(
+            json.dumps(
+                {
+                    "title": "Run 2 Phase 2",
+                    "findings": [
+                        {
+                            "severity": "中",
+                            "verdict": "确认错误",
+                            "category": "初筛",
+                            "location": "Source Data Fig 1.csv / B3",
+                            "original_value": "15.6789",
+                            "description": "待复核候选",
+                            "evidence": "初筛异常",
+                            "suggestion": "复核",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self._run_tool("save-checkpoint", "--run-dir", str(run2_dir), "--run-id", "run2", "--phase", "Parallel Audit", "--input", str(p2_src))
+
+        r_int2 = self._run_hook(INT_HOOK, {"event": "StopCancelled", "sessionId": "sess2", "cwd": str(paper)})
+        self.assertEqual(r_int2.returncode, 0)
+        # Official bundle from Round 1 is 100% UNTOUCHED!
+        bundle_still_r1 = json.loads((out_dir / "solidification_bundle.json").read_text(encoding="utf-8"))
+        self.assertEqual(bundle_still_r1["run_id"], "run1")
+        self.assertFalse(bundle_still_r1["partial"])
+        # Partial bundle has run2's checkpoint as unverified candidate (NOT confirmed!)
+        partial_b = json.loads((out_dir / "solidification_bundle.partial.json").read_text(encoding="utf-8"))
+        self.assertEqual(partial_b["run_id"], "run2")
+        self.assertTrue(partial_b["partial"])
+        self.assertEqual(partial_b["counts"]["confirmed"], 0)
+        self.assertEqual(partial_b["counts"]["unverified_candidates"], 1)
+        self.assertFalse(Path(inv2["lock_path"]).exists())
+
+        # Round 3: Mutate original file mid-audit -> export-report MUST fail (rc=2, published=false) & unlock MUST exit non-zero!
+        inv3 = json.loads(
+            self._run_tool("inventory", "--root", str(paper), "--run-id", "run3", "--session-id", "sess3").stdout
+        )
+        self.assertEqual(self._run_tool("scan", "--manifest", inv3["manifest_path"]).returncode, 0)
+        f3_src = self.base / "f3.json"
+        f3_obj = json.loads(f1_src.read_text(encoding="utf-8"))
+        f3_obj["run_id"] = "run3"
+        f3_obj["manifest_fingerprint"] = inv3["manifest_fingerprint"]
+        f3_obj["manifest_revision"] = 0
+        f3_src.write_text(json.dumps(f3_obj, ensure_ascii=False), encoding="utf-8")
+        src_file.write_text("Sample,Val\nS1,999.999\nS2,15.6789\n", encoding="utf-8")
+        r_exp3 = self._run_tool(
+            "export-report",
+            "--findings",
+            str(f3_src),
+            "--manifest",
+            inv3["manifest_path"],
+            "--out-dir",
+            str(out_dir),
+            "--clean",
+        )
+        self.assertEqual(r_exp3.returncode, 2)
+        exp3 = json.loads(r_exp3.stdout)
+        self.assertFalse(exp3["ok"])
+        self.assertFalse(exp3["integrity_ok"])
+        self.assertFalse(exp3["published"])
+        # Official bundle STILL belongs to clean run1!
+        self.assertEqual(json.loads((out_dir / "solidification_bundle.json").read_text(encoding="utf-8"))["run_id"], "run1")
+
+        r_unl3 = self._run_tool("unlock", "--run-id", "run3", "--manifest", inv3["manifest_path"])
+        self.assertEqual(r_unl3.returncode, 2)
+        unl3 = json.loads(r_unl3.stdout)
+        self.assertTrue(unl3["released"])
+        self.assertFalse(unl3["integrity_ok"])
+
+    # ------------------------------------------------------------------
+    # P1-01, P1-09, P1-10, P1-11, P1-14, P1-16: Classification, scan, validation
+    # ------------------------------------------------------------------
+    def test_p1_single_file_classification_fdr_exact_dup_truncation_and_validation(self) -> None:
+        # P1-14: Classification & figure key edge cases
+        self.assertEqual(pa.classify_file("raw/mouse.csv"), "raw_instrument")
+        self.assertEqual(pa.classify_file("set/raw/mouse.csv"), "raw_instrument")
+        self.assertEqual(pa.classify_file("Fig. 1.pdf"), "figures")
+        self.assertEqual(pa.classify_file("unprocessed_counts.csv"), "source_data")
+        self.assertEqual(pa.classify_file("template.csv"), "source_data")
+        self.assertEqual(pa._extract_fig_key("processed 2/fig6.xlsx"), "Fig 6")
+
+        # P1-01: Single-file input resolves sibling output dir cleanly
+        single_dir = self.base / "single_dir"
+        single_dir.mkdir()
+        single_doc = single_dir / "manuscript.docx"
+        d = docx.Document()
+        d.add_paragraph("Single manuscript test n = 5.")
+        d.save(single_doc)
+        r_single = self._run_tool("inventory", "--root", str(single_doc), "--no-lock")
+        self.assertEqual(r_single.returncode, 0, r_single.stdout + r_single.stderr)
+        s_inv = json.loads(r_single.stdout)
+        self.assertEqual(Path(s_inv["out_dir"]).parent, single_dir.resolve())
+        self.assertEqual(s_inv["file_count"], 1)
+
+        # P1-09 (multi-group P/FDR no Cartesian false positive) + P1-10 (1.234561 != 1.234562) + P1-11 (truncation)
+        scan_dir = self.base / "scan_edge"
+        scan_dir.mkdir()
+        (scan_dir / "A.csv").write_text(
+            "A_P_val,A_FDR,B_P_val,B_FDR,Val\n0.8,0.9,0.001,0.01,1.234561\n", encoding="utf-8"
+        )
+        (scan_dir / "B.csv").write_text("Val\n1.234562\n", encoding="utf-8")
+
+        inv_s = json.loads(self._run_tool("inventory", "--root", str(scan_dir), "--no-lock").stdout)
+        scan_res = json.loads(self._run_tool("scan", "--manifest", inv_s["manifest_path"]).stdout)
+        self.assertEqual(scan_res["highlights"]["fdr_lt_p_violations"], 0)
+        self.assertEqual(scan_res["highlights"]["cross_sheet_exact_duplicates"], 0)
+
+        # P1-11: Explicit CSV truncation warning when row count exceeds MAX_CSV_ROWS
+        big_csv = scan_dir / "big.csv"
+        with big_csv.open("w", encoding="utf-8") as fh:
+            fh.write("x,y\n")
+            for i in range(15):
+                fh.write(f"{i},{i + 0.1234}\n")
+        with mock.patch.object(pa, "MAX_CSV_ROWS", 10):
+            sheets, _, _, warns = pa._read_excel_sheets(big_csv)
+        self.assertEqual(sheets[0]["status"], "truncated")
+        self.assertEqual(len(warns), 1)
+        self.assertEqual(warns[0]["total_rows"], 16)
+
+        # P1-16: Empty {} and None location/evidence MUST be rejected!
+        empty_p = self.base / "empty.json"
+        empty_p.write_text("{}", encoding="utf-8")
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(empty_p), "--manifest", inv_s["manifest_path"], "--out-dir", inv_s["out_dir"]).returncode,
+            2,
+        )
+        none_p = self.base / "none_ev.json"
+        none_p.write_text(
+            json.dumps({"audit_completed": True, "findings": [{"verdict": "确认错误", "location": None, "evidence": None}]}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(none_p), "--manifest", inv_s["manifest_path"], "--out-dir", inv_s["out_dir"]).returncode,
+            2,
+        )
+
+    # ------------------------------------------------------------------
+    # P1-12, P1-13, P1-15, P1-02: Keyed lineage, >40 counts, collision-free figures, live recheck
+    # ------------------------------------------------------------------
+    def test_p1_lineage_sample_swap_multiset_counts_figures_and_live_recheck(self) -> None:
+        # P1-12: Unkeyed multiset 1-to-1 does NOT return 100% on [21.963, 21.963] vs [21.963]
+        mres = pa._reconcile_multiset_1to1(
+            [{"value": 21.963}, {"value": 21.963}],
+            [{"value": 21.963}],
+        )
+        self.assertEqual(mres["alignment_mode"], "unkeyed_multiset_candidate_only")
+        self.assertEqual(mres["exact_match_rate"], 0.5)
+        self.assertEqual(mres["unmatched_left_count"], 1)
+
+        # P1-13: 50 factor-of-100 mismatches report true count 50 (not capped at 40!)
+        left50 = [{"value": round(0.15 + i * 0.01, 4)} for i in range(50)]
+        right50 = [{"value": round((0.15 + i * 0.01) * 100.0, 4)} for i in range(50)]
+        r50 = pa._reconcile_multiset_1to1(left50, right50)
+        self.assertEqual(r50["factor100_mismatch_count"], 50)
+        self.assertEqual(len(r50["factor100_mismatches"]), 40)
+
+        # P1-12: Keyed lineage catches sample swap ([S1=21.963, S2=25.124] vs [S1=25.124, S2=21.963]) + preserves 0.0034/6/100
+        v2 = self.base / "v2_edge"
+        (v2 / "figure 6" / "raw").mkdir(parents=True)
+        (v2 / "figure 6" / "processed").mkdir(parents=True)
+        (v2 / "figure 6" / "raw" / "flowjo_6.csv").write_text(
+            "Sample,Pct,SmallP,Count\nS1,21.963,0.0034,6\nS2,25.124,0.0219,100\n", encoding="utf-8"
+        )
+        (v2 / "figure 6" / "processed" / "proc_6.csv").write_text(
+            "Sample,Pct,SmallP,Count\nS1,25.124,0.0034,6\nS2,21.963,0.0219,100\n", encoding="utf-8"
+        )
+
+        # P1-15: Two PDFs with same basename in subdirs + panel-level n swap + scientific P=1.2e-5 + WB PDF
+        (v2 / "a").mkdir()
+        (v2 / "b").mkdir()
+        p1 = fitz.open()
+        p1.new_page().insert_text((72, 72), "Fig. 1a (n = 5), Fig. 1b (n = 10). P = 1.2e-5")
+        p1.save(v2 / "a" / "Fig1.pdf")
+        p1.close()
+        p2 = fitz.open()
+        p2.new_page().insert_text((72, 72), "Fig. 2 (n = 6). P < 0.0001")
+        p2.save(v2 / "b" / "Fig1.pdf")
+        p2.close()
+        wbp = fitz.open()
+        wbp.new_page().insert_text((72, 72), "Fig. 2 Unprocessed western blot 42 kDa")
+        wbp.save(v2 / "Fig 2 Unprocessed western blots.pdf")
+        wbp.close()
+        prs = Presentation()
+        s = prs.slides.add_slide(prs.slide_layouts[1])
+        s.shapes.title.text = "Legends"
+        s.placeholders[1].text = "Fig. 1a (n = 10), Fig. 1b (n = 5)."
+        prs.save(v2 / "Slides.pptx")
+
+        inv = json.loads(self._run_tool("inventory", "--root", str(v2), "--no-lock").stdout)
+        lin = json.loads(self._run_tool("lineage", "--manifest", inv["manifest_path"]).stdout)
+        lin_detail = json.loads(Path(lin["lineage_report_path"]).read_text(encoding="utf-8"))
+        c12 = lin_detail["figure_groups"]["Fig 6"]["raw_vs_processed"]
+        self.assertEqual(c12["alignment_mode"], "keyed_sample_metric_1to1")
+        self.assertEqual(c12["value_mismatch_count"], 2)  # S1 & S2 Pct swap caught!
+        self.assertEqual(c12["exact_match_count"], 4)  # SmallP (0.0034, 0.0219) & Count (6, 100) preserved & matched!
+
+        fig = json.loads(self._run_tool("figures", "--manifest", inv["manifest_path"], "--dpi", "100").stdout)
+        fig_detail = json.loads(Path(fig["figures_index_path"]).read_text(encoding="utf-8"))
+        render_paths = [
+            pg["render_png"]
+            for pdf_entry in fig_detail["pdf_figures"]
+            for pg in pdf_entry["figure_pages"]
+            if pg.get("render_png")
+        ]
+        # Distinct PNG paths for a/Fig1.pdf and b/Fig1.pdf (zero overwrite!)
+        self.assertEqual(len(render_paths), 2)
+        self.assertEqual(len(set(render_paths)), 2)
+        # Scientific P = 1.2e-5 extracted!
+        all_pvals = [pv for pe in fig_detail["pdf_figures"] for pg in pe["figure_pages"] for pv in pg["printed_p_values"]]
+        self.assertTrue(any("1.2e-5" in pv for pv in all_pvals), all_pvals)
+        # Panel-level n swap (Fig 1a & Fig 1b) BOTH caught!
+        mismatch_figs = {m["figure"] for m in fig_detail["pptx_pdf_n_mismatches"]}
+        self.assertEqual(mismatch_figs, {"Fig 1a", "Fig 1b"})
+        # WB PDF rendered
+        self.assertTrue(fig_detail["western_blot_raw"][0]["page_labels"][0]["render_png"])
+
+        # P1-02: recheck-diff detects live file edit WITHOUT re-running inventory!
+        (v2 / "figure 6" / "processed" / "proc_6.csv").write_text(
+            "Sample,Pct,SmallP,Count\nS1,21.963,0.0034,6\nS2,25.124,0.0219,100\n", encoding="utf-8"
+        )
+        r_rec = self._run_tool(
+            "recheck-diff",
+            "--manifest",
+            inv["manifest_path"],
+            "--prev-bundle",
+            inv["manifest_path"],
+        )
+        self.assertEqual(r_rec.returncode, 0, r_rec.stdout)
+        rec = json.loads(r_rec.stdout)
+        self.assertEqual(rec["modified_count"], 1)
+
+    # ------------------------------------------------------------------
+    # Round-3 Gate 1: Real multi-process mutex race, duplicate run_id, token,
+    # unbound lock isolation, same-dir cross-session pip, chained shell deny
+    # ------------------------------------------------------------------
+    def test_r3_gate1_real_multiprocess_mutex_and_hook_boundaries(self) -> None:
+        paper = self.base / "paper_race"
+        paper.mkdir()
+        (paper / "data.csv").write_text("a,b\n1,2.5\n", encoding="utf-8")
+
+        # 4 real OS processes race on the exact same directory simultaneously
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    str(PAPER_AUDIT),
+                    "inventory",
+                    "--root",
+                    str(paper),
+                    "--run-id",
+                    f"race-{i}",
+                    "--session-id",
+                    f"sess-{i}",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=self.env,
+            )
+            for i in range(4)
+        ]
+        results = [(p.wait(), p.communicate()) for p in procs]
+        winners = [json.loads(out) for rc, (out, _) in results if rc == 0]
+        losers = [rc for rc, _ in results if rc != 0]
+        self.assertEqual(len(winners), 1, f"Expected exactly 1 winner, got {results}")
+        self.assertEqual(losers, [3, 3, 3])
+        win = winners[0]
+
+        # Same-dir different session pip install MUST be allowed (R2-P0-02)
+        r_pip_other = self._run_hook(
+            PRE_HOOK,
+            {
+                "sessionId": "different-session",
+                "cwd": str(paper),
+                "toolName": "run_terminal_command",
+                "toolInput": {"command": "pip install requests"},
+            },
+        )
+        self.assertEqual(r_pip_other.returncode, 0, r_pip_other.stdout)
+
+        # Chained paper_audit.py command MUST be denied immediately (no fallthrough!)
+        r_chain_benign = self._run_hook(
+            PRE_HOOK,
+            {
+                "sessionId": f"sess-{win['run_id'].split('-')[1]}",
+                "cwd": str(paper),
+                "toolName": "run_terminal_command",
+                "toolInput": {"command": f"python3 paper_audit.py scan --manifest x && echo hi"},
+            },
+        )
+        self.assertEqual(r_chain_benign.returncode, 2)
+
+        # Mutating command mixing locked root AND allowed_write_dir MUST STILL be denied!
+        r_mixed = self._run_hook(
+            PRE_HOOK,
+            {
+                "sessionId": f"sess-{win['run_id'].split('-')[1]}",
+                "cwd": str(paper),
+                "toolName": "run_terminal_command",
+                "toolInput": {"command": f"rm -f {paper}/data.csv && echo ok > {win['out_dir']}/ok.txt"},
+            },
+        )
+        self.assertEqual(r_mixed.returncode, 2)
+
+        # Wrong lock_token MUST be rejected on unlock
+        r_bad_tok = self._run_tool(
+            "unlock", "--run-id", win["run_id"], "--manifest", win["manifest_path"], "--lock-token", "wrong-token"
+        )
+        self.assertEqual(r_bad_tok.returncode, 2)
+        self.assertTrue(Path(win["lock_path"]).exists())
+
+        # Valid unlock with token succeeds
+        r_ok_unl = self._run_tool(
+            "unlock", "--run-id", win["run_id"], "--manifest", win["manifest_path"], "--lock-token", win["lock_token"]
+        )
+        self.assertEqual(r_ok_unl.returncode, 0)
+        self.assertFalse(Path(win["lock_path"]).exists())
+
+        # Duplicate run_id MUST be rejected even after previous run unlocked!
+        r_dup_rid = self._run_tool("inventory", "--root", str(paper), "--run-id", win["run_id"], "--session-id", "sessX")
+        self.assertEqual(r_dup_rid.returncode, 3)
+
+        # Unbound lock (no session_id) MUST NOT be cancelled by another session in same cwd (R2-P0-01)
+        inv_unbound = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "run-unbound").stdout)
+        self.assertTrue(inv_unbound["ok"])
+        r_int_other = self._run_hook(
+            INT_HOOK, {"event": "StopCancelled", "sessionId": "some-other-session", "cwd": str(paper)}
+        )
+        self.assertEqual(r_int_other.returncode, 0)
+        self.assertTrue(Path(inv_unbound["lock_path"]).exists())
+        self._run_tool("unlock", "--run-id", "run-unbound", "--manifest", inv_unbound["manifest_path"])
+
+    # ------------------------------------------------------------------
+    # Round-3 Gate 2: Post-staging integrity check (mid-DOCX mutation) +
+    # transactional convenience rollback on os.replace failure (R2-P0-03)
+    # ------------------------------------------------------------------
+    def test_r3_gate2_post_staging_integrity_and_atomic_publish_rollback(self) -> None:
+        paper = self.base / "paper_atomic"
+        paper.mkdir()
+        orig = paper / "Source Data Fig 1.csv"
+        orig.write_text("Sample,Val\nS1,10.5\nS2,20.5\n", encoding="utf-8")
+
+        def _write_findings(path: Path, run_id: str, title: str, mfp: str) -> None:
+            path.write_text(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "manifest_fingerprint": mfp,
+                        "manifest_revision": 0,
+                        "title": title,
+                        "audit_completed": True,
+                        "findings": [
+                            {
+                                "severity": "高",
+                                "verdict": "确认错误",
+                                "verification_status": "verified",
+                                "category": "数值",
+                                "location": "Source Data Fig 1.csv / B2",
+                                "original_value": "10.5",
+                                "description": f"Error for {title}",
+                                "evidence": "recomputed 11.0",
+                                "suggestion": "fix",
+                            }
+                        ],
+                        "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，发现明确错误或不一致", "note": "ok"}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+        # 1. Clean Round 1 publish
+        inv1 = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r-v1", "--no-lock").stdout)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv1["manifest_path"]).returncode, 0)
+        out_dir = Path(inv1["out_dir"])
+        f1 = self.base / "f_v1.json"
+        _write_findings(f1, "r-v1", "Release V1", inv1["manifest_fingerprint"])
+        r1 = self._run_tool("export-report", "--findings", str(f1), "--manifest", inv1["manifest_path"], "--out-dir", str(out_dir), "--clean")
+        self.assertEqual(r1.returncode, 0, r1.stdout)
+
+        v1_docx = (out_dir / "论文数据固化核查报告.docx").read_bytes()
+        v1_csv = (out_dir / "核查发现清单.csv").read_bytes()
+        v1_bundle = (out_dir / "solidification_bundle.json").read_bytes()
+        v1_ptr = (out_dir / "latest-complete.json").read_bytes()
+
+        # 2. Fault Injection A: mutate original file DURING Document.save() -> MUST fail post-staging integrity!
+        inv2 = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r-v2-mut", "--no-lock").stdout)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv2["manifest_path"]).returncode, 0)
+        f2 = self.base / "f_v2.json"
+        _write_findings(f2, "r-v2-mut", "Release V2 Mutated", inv2["manifest_fingerprint"])
+
+        real_save = docx.document.Document.save
+
+        def mutating_save(doc_self, path_or_stream):
+            real_save(doc_self, path_or_stream)
+            orig.write_text("Sample,Val\nS1,999.9\nS2,20.5\n", encoding="utf-8")
+
+        args_mut = mock.MagicMock(
+            findings=str(f2),
+            manifest=inv2["manifest_path"],
+            out_dir=str(out_dir),
+            title="",
+            clean=True,
+            partial=False,
+            skip_rehash=False,
+            interrupt=False,
+        )
+        buf_mut = io.StringIO()
+        with mock.patch.object(docx.document.Document, "save", autospec=True, side_effect=mutating_save), redirect_stdout(buf_mut):
+            rc_mut = pa.cmd_export_report(args_mut)
+        self.assertEqual(rc_mut, 2, buf_mut.getvalue())
+        res_mut = json.loads(buf_mut.getvalue())
+        self.assertFalse(res_mut["published"])
+        self.assertFalse(res_mut["integrity_ok"])
+        # Official V1 triad + pointer MUST be 100% intact!
+        self.assertEqual((out_dir / "论文数据固化核查报告.docx").read_bytes(), v1_docx)
+        self.assertEqual((out_dir / "核查发现清单.csv").read_bytes(), v1_csv)
+        self.assertEqual((out_dir / "solidification_bundle.json").read_bytes(), v1_bundle)
+        self.assertEqual((out_dir / "latest-complete.json").read_bytes(), v1_ptr)
+
+        # 3. Fault Injection B: os.replace fails on CSV convenience copy (after DOCX already replaced!) -> MUST ROLL BACK!
+        orig.write_text("Sample,Val\nS1,10.5\nS2,20.5\n", encoding="utf-8")
+        inv3 = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r-v3-rb", "--no-lock").stdout)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv3["manifest_path"]).returncode, 0)
+        f3 = self.base / "f_v3.json"
+        _write_findings(f3, "r-v3-rb", "Release V3 Rollback", inv3["manifest_fingerprint"])
+
+        real_replace = os.replace
+
+        def failing_csv_replace(src, dst):
+            if str(dst).endswith("核查发现清单.csv") and ".pubtmp" in str(src):
+                raise OSError("simulated disk error on CSV replace")
+            return real_replace(src, dst)
+
+        args_rb = mock.MagicMock(
+            findings=str(f3),
+            manifest=inv3["manifest_path"],
+            out_dir=str(out_dir),
+            title="",
+            clean=True,
+            partial=False,
+            skip_rehash=False,
+            interrupt=False,
+        )
+        buf_rb = io.StringIO()
+        with mock.patch.object(pa.os, "replace", side_effect=failing_csv_replace), redirect_stdout(buf_rb):
+            rc_rb = pa.cmd_export_report(args_rb)
+        self.assertEqual(rc_rb, 2, buf_rb.getvalue())
+        res_rb = json.loads(buf_rb.getvalue())
+        self.assertFalse(res_rb["published"])
+        # ALL FOUR files MUST still match V1 identically (NO mixed DOCX V3 + CSV V1!)
+        self.assertEqual((out_dir / "论文数据固化核查报告.docx").read_bytes(), v1_docx)
+        self.assertEqual((out_dir / "核查发现清单.csv").read_bytes(), v1_csv)
+        self.assertEqual((out_dir / "solidification_bundle.json").read_bytes(), v1_bundle)
+        self.assertEqual((out_dir / "latest-complete.json").read_bytes(), v1_ptr)
+
+    # ------------------------------------------------------------------
+    # Round-3 Gate 3: Cross-run checkpoint rejection, strict official gate,
+    # fallback force-unverified, and interrupt preserving author-filled draft CSV
+    # ------------------------------------------------------------------
+    def test_r3_gate3_cross_run_rejection_strict_official_and_draft_preservation(self) -> None:
+        paper = self.base / "paper_ckpt"
+        paper.mkdir()
+        (paper / "s.csv").write_text("x,y\n1,2.345\n", encoding="utf-8")
+
+        inv = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "run-main", "--session-id", "sess-main").stdout)
+        run_dir = Path(inv["run_dir"])
+        out_dir = Path(inv["out_dir"])
+
+        # Cross-run save-checkpoint MUST be rejected (rc=2)
+        wrong_ckpt = self.base / "wrong_ckpt.json"
+        wrong_ckpt.write_text(json.dumps({"run_id": "run-other", "findings": []}), encoding="utf-8")
+        r_bad_ckpt = self._run_tool("save-checkpoint", "--run-dir", str(run_dir), "--run-id", "run-main", "--phase", "Parallel Audit", "--input", str(wrong_ckpt))
+        self.assertEqual(r_bad_ckpt.returncode, 2)
+
+        # Cross-run export-report MUST be rejected (rc=2)
+        wrong_exp = self.base / "wrong_exp.json"
+        wrong_exp.write_text(
+            json.dumps({
+                "run_id": "run-other",
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "Fig 1", "source_files": "s.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(wrong_exp), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+
+        # Official export MUST reject audit_completed=False AND empty coverage AND unverified findings
+        incomplete_exp = self.base / "inc_exp.json"
+        incomplete_exp.write_text(
+            json.dumps({
+                "run_id": "run-main",
+                "audit_completed": False,
+                "findings": [{"verdict": "确认错误", "location": "s.csv/A1", "evidence": "bad"}],
+                "coverage": [{"item": "Fig 1", "source_files": "s.csv", "status": "已核查，发现明确错误或不一致", "note": "x"}],
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(incomplete_exp), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+        nocov_exp = self.base / "nocov_exp.json"
+        nocov_exp.write_text(json.dumps({"run_id": "run-main", "audit_completed": True, "findings": [], "coverage": []}), encoding="utf-8")
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(nocov_exp), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+
+        # Fallback forces unverified EVEN IF finding explicitly sets verification_status='verified'!
+        norm = pa._normalize_finding_ids(
+            [{"verdict": "确认错误", "verification_status": "verified", "location": "x", "evidence": "y"}],
+            unverified_fallback=True,
+        )
+        self.assertEqual(norm[0]["verification_status"], "unverified")
+        self.assertEqual(norm[0]["id"], "U-01")
+
+        # Author-filled draft CSV MUST NOT be lost when StopCancelled fires!
+        draft_payload = self.base / "draft_p.json"
+        draft_payload.write_text(
+            json.dumps({
+                "run_id": "run-main",
+                "audit_completed": False,
+                "unverified_fallback": False,
+                "findings": [
+                    {
+                        "id": "A-01",
+                        "severity": "高",
+                        "verdict": "确认错误",
+                        "verification_status": "verified",
+                        "location": "s.csv / B2",
+                        "original_value": "2.345",
+                        "description": "待作者确认",
+                        "evidence": "计算值 2.500",
+                        "suggestion": "核实",
+                    }
+                ],
+                "coverage": [{"item": "s.csv", "source_files": "s.csv", "status": "部分核查", "note": "draft"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("save-checkpoint", "--run-dir", str(run_dir), "--run-id", "run-main", "--phase", "Cross-Verify", "--input", str(draft_payload)).returncode,
+            0,
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(run_dir / "checkpoint.json"), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--partial", "--clean").returncode,
+            0,
+        )
+        draft_csv = out_dir / "核查发现清单_阶段性草稿.csv"
+        txt = draft_csv.read_text(encoding="utf-8-sig")
+        # Simulate author filling in the last column
+        lines = txt.splitlines()
+        lines[1] = lines[1] + "作者已核实并准备重传源数据"
+        draft_csv.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+
+        # Now StopCancelled fires for sess-main!
+        r_int = self._run_hook(INT_HOOK, {"event": "StopCancelled", "sessionId": "sess-main", "cwd": str(paper)})
+        self.assertEqual(r_int.returncode, 0)
+        # Author's filled draft CSV is STILL intact, backup exists, and partial bundle records author_responses!
+        self.assertIn("作者已核实并准备重传源数据", draft_csv.read_text(encoding="utf-8-sig"))
+        backups = list((run_dir / "backups").glob("prev_csv_*.csv"))
+        self.assertTrue(len(backups) >= 1)
+        latest_partial = json.loads((out_dir / "latest-partial.json").read_text(encoding="utf-8"))
+        partial_bundle = json.loads(Path(latest_partial["bundle_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(len(partial_bundle["author_responses"]), 1)
+        self.assertIn("作者已核实", partial_bundle["author_responses"][0]["author_response"])
+
+    # ------------------------------------------------------------------
+    # Round-3 Gate 4: End-to-end interactive rebuttal (draft -> author edit ->
+    # recheck-diff -> refresh-manifest -> official publish -> unlock)
+    # ------------------------------------------------------------------
+    def test_r3_gate4_interactive_rebuttal_refresh_manifest_and_publish(self) -> None:
+        paper = self.base / "paper_rebuttal"
+        paper.mkdir()
+        src = paper / "Source Data Fig 1.csv"
+        src.write_text("Sample,Val\nS1,10.0\n", encoding="utf-8")
+
+        inv = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "run-reb", "--session-id", "sess-reb").stdout)
+        run_dir = Path(inv["run_dir"])
+        out_dir = Path(inv["out_dir"])
+
+        # Step 1: Export draft CSV
+        p_draft = self.base / "reb_draft.json"
+        p_draft.write_text(
+            json.dumps({
+                "run_id": "run-reb",
+                "audit_completed": True,
+                "findings": [
+                    {
+                        "id": "A-01",
+                        "severity": "高",
+                        "verdict": "确认错误",
+                        "verification_status": "verified",
+                        "location": "Source Data Fig 1.csv / B2",
+                        "original_value": "10.0",
+                        "description": "数值错误",
+                        "evidence": "应为 12.0",
+                        "suggestion": "修正",
+                    }
+                ],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，发现明确错误或不一致", "note": "draft"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(p_draft), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--partial", "--clean").returncode,
+            0,
+        )
+
+        # Step 2: Author fills draft CSV AND updates original file
+        draft_csv = out_dir / "核查发现清单_阶段性草稿.csv"
+        lines = draft_csv.read_text(encoding="utf-8-sig").splitlines()
+        lines[1] = lines[1] + "已修正为12.0"
+        draft_csv.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+        src.write_text("Sample,Val\nS1,12.0\n", encoding="utf-8")
+
+        # Step 3: recheck-diff detects BOTH file edit & author annotation
+        r_diff = self._run_tool(
+            "recheck-diff",
+            "--manifest", inv["manifest_path"],
+            "--prev-bundle", str(out_dir / "solidification_bundle.partial.json"),
+            "--csv", str(draft_csv),
+            "--out", str(run_dir),
+        )
+        self.assertEqual(r_diff.returncode, 0, r_diff.stdout)
+        diff_out = json.loads(r_diff.stdout)
+        self.assertEqual(diff_out["modified_count"], 1)
+        self.assertEqual(diff_out["author_response_count"], 1)
+
+        # Step 4: refresh-manifest preserves initial baseline & updates manifest.json + re-scan refreshed baseline
+        r_ref = self._run_tool("refresh-manifest", "--manifest", inv["manifest_path"])
+        self.assertEqual(r_ref.returncode, 0, r_ref.stdout)
+        self.assertTrue((run_dir / "manifest_initial.json").exists())
+        ref_out = json.loads(r_ref.stdout)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+
+        # Step 5: Official export succeeds (bound to refreshed manifest_fingerprint + manifest_revision) & folds author_responses
+        p_final = self.base / "reb_final.json"
+        p_final.write_text(
+            json.dumps({
+                "run_id": "run-reb",
+                "manifest_fingerprint": ref_out["manifest_fingerprint"],
+                "manifest_revision": ref_out["manifest_revision"],
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，未发现明确错误", "note": "作者修正后复核通过"}],
+                "passed_controls": ["Source Data Fig 1.csv B2 已核实为 12.0"],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_pub = self._run_tool("export-report", "--findings", str(p_final), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--clean")
+        self.assertEqual(r_pub.returncode, 0, r_pub.stdout)
+        pub = json.loads(r_pub.stdout)
+        self.assertTrue(pub["published"])
+        self.assertTrue(pub["integrity_ok"])
+        official_bundle = json.loads(Path(pub["bundle_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(len(official_bundle["author_responses"]), 1)
+        self.assertEqual(official_bundle["author_responses"][0]["author_response"], "已修正为12.0")
+
+        # Step 6: Unlock succeeds cleanly with lock_token
+        r_unl = self._run_tool("unlock", "--run-id", "run-reb", "--manifest", inv["manifest_path"], "--lock-token", inv["lock_token"])
+        self.assertEqual(r_unl.returncode, 0, r_unl.stdout)
+
+    # ------------------------------------------------------------------
+    # Round-3 P1 fixes: Chinese single-file dir, deleted single-file integrity,
+    # FDR headers & tiny P, duplicate sample keys, 800-dup multiset speed,
+    # Fig1a.csv key, shorthand (a)/(b) panels, A-01 ID collision, spaced **, corrupt ipynb
+    # ------------------------------------------------------------------
+    def test_r3_p1_all_edge_cases(self) -> None:
+        # 1. Chinese single-file output directories do NOT collide + deleted single-file does NOT scan siblings
+        zh_dir = self.base / "zh_single"
+        zh_dir.mkdir()
+        f_a = zh_dir / "甲.docx"
+        f_b = zh_dir / "乙.docx"
+        for fp in (f_a, f_b):
+            d = docx.Document()
+            d.add_paragraph("测试")
+            d.save(fp)
+        inv_a = json.loads(self._run_tool("inventory", "--root", str(f_a), "--no-lock").stdout)
+        inv_b = json.loads(self._run_tool("inventory", "--root", str(f_b), "--no-lock").stdout)
+        self.assertNotEqual(inv_a["out_dir"], inv_b["out_dir"])
+
+        f_a.unlink()
+        ver = pa.verify_manifest_integrity(Path(inv_a["manifest_path"]))
+        self.assertFalse(ver["ok"])
+        self.assertEqual(ver["missing"], ["甲.docx"])
+        self.assertEqual(ver["added"], [])  # Must NOT report 乙.docx as added!
+
+        # 2. FDR pairing (A_P/A_FDR, P-value/FDR, 1e-20/1e-30, ambiguous duplicate P skipped)
+        fdr_dir = self.base / "fdr_edge"
+        fdr_dir.mkdir()
+        (fdr_dir / "fdr1.csv").write_text("A_P,A_FDR,P-value,FDR\n0.05,0.01,1e-20,1e-30\n", encoding="utf-8")
+        (fdr_dir / "fdr_ambig.csv").write_text("P,P,FDR\n0.8,0.001,0.01\n", encoding="utf-8")
+        (fdr_dir / "broken.ipynb").write_text("{not valid json", encoding="utf-8")
+
+        inv_f = json.loads(self._run_tool("inventory", "--root", str(fdr_dir), "--no-lock").stdout)
+        scan_f = json.loads(self._run_tool("scan", "--manifest", inv_f["manifest_path"]).stdout)
+        # Both A_P/A_FDR (0.05 vs 0.01) AND P-value/FDR (1e-20 vs 1e-30) caught; ambiguous P,P,FDR NOT false-flagged!
+        self.assertEqual(scan_f["highlights"]["fdr_lt_p_violations"], 2)
+        # Corrupt ipynb sets coverage_incomplete=True!
+        self.assertTrue(scan_f["coverage_incomplete"])
+        self.assertGreaterEqual(scan_f["read_error_count"], 1)
+        self.assertGreaterEqual(scan_f["highlights"]["code_syntax_errors"], 1)
+
+        # 3. Duplicate sample key in lineage downgrades instead of silent overwrite
+        dup_lin = self.base / "dup_lin"
+        (dup_lin / "raw").mkdir(parents=True)
+        (dup_lin / "processed").mkdir(parents=True)
+        (dup_lin / "raw" / "Fig1a.csv").write_text("Sample,Val\nS1,10.5\nS1,99.9\n", encoding="utf-8")
+        (dup_lin / "processed" / "Fig1b.csv").write_text("Sample,Val\nS1,99.9\nS1,99.9\n", encoding="utf-8")
+        self.assertEqual(pa._extract_fig_key("Fig1a.csv"), "Fig 1")
+        self.assertEqual(pa._extract_fig_key("Fig2b.csv"), "Fig 2")
+
+        inv_dl = json.loads(self._run_tool("inventory", "--root", str(dup_lin), "--no-lock").stdout)
+        lin_dl = json.loads(self._run_tool("lineage", "--manifest", inv_dl["manifest_path"]).stdout)
+        dl_detail = json.loads(Path(lin_dl["lineage_report_path"]).read_text(encoding="utf-8"))
+        self.assertIn("Fig 1", dl_detail["figure_groups"])
+        cmp_dl = dl_detail["figure_groups"]["Fig 1"]["raw_vs_processed"]
+        self.assertEqual(cmp_dl["alignment_mode"], "duplicate_key_fallback_multiset")
+        self.assertLess(cmp_dl["exact_match_rate"], 1.0)
+        self.assertIn("S1:Val", cmp_dl["duplicate_keys"])
+
+        # 4. All-duplicate 800-item multiset runs fast (amortized O(n log n))
+        import time as _t
+        t0 = _t.perf_counter()
+        dup800 = pa._reconcile_multiset_1to1([{"value": 1.2345}] * 800, [{"value": 1.2345}] * 800)
+        elapsed = _t.perf_counter() - t0
+        self.assertEqual(dup800["exact_match_count"], 800)
+        self.assertLess(elapsed, 0.5, f"Multiset took too long: {elapsed:.3f}s")
+
+        # 5. Shorthand panel n extraction: Fig. 1 (a) ... n=5 (b) ... n=10
+        nm = pa._extract_fig_n_map("Fig. 1 (a) Control mice (n = 5) and (b) KO mice (n = 10).")
+        self.assertEqual(nm.get("Fig 1a"), {"5"})
+        self.assertEqual(nm.get("Fig 1b"), {"10"})
+
+        # 6. Mixed existing A-01 + unnumbered confirmed finding produces unique IDs + spaced ** preserved
+        norm_mix = pa._normalize_finding_ids(
+            [
+                {"id": "A-01", "verdict": "确认错误", "verification_status": "verified"},
+                {"verdict": "确认不一致", "verification_status": "verified"},
+            ],
+            unverified_fallback=False,
+        )
+        self.assertEqual([f["id"] for f in norm_mix], ["A-01", "A-02"])
+        self.assertEqual(
+            pa._clean_prose_md("Compute x ** 2 + y ** 3 and **bold** text"),
+            "Compute x ** 2 + y ** 3 and bold text",
+        )
+
+    # ------------------------------------------------------------------
+    # Round-4 Closure: N-P0-01..04, R2-P0-02 multi-line/mkdir, N-P1-01..07
+    # ------------------------------------------------------------------
+    def test_r4_all_new_p0_and_p1_fault_injections(self) -> None:
+        paper_a = self.base / "paper_r4_a"
+        paper_b = self.base / "paper_r4_b"
+        paper_a.mkdir()
+        paper_b.mkdir()
+        orig_a = paper_a / "Source Data Fig 1.csv"
+        orig_a.write_text("Sample,Val\nS1,10.0\nS2,20.0\n", encoding="utf-8")
+        (paper_b / "other.csv").write_text("Sample,Val\nS1,5.0\n", encoding="utf-8")
+
+        # N-P1-06: inventory exception after lock acquisition MUST NOT leak lock!
+        args_fail_inv = mock.MagicMock(
+            root=str(paper_a), out="", run_id="inv-boom", session_id="s-boom", no_lock=False, lock_dir=""
+        )
+        buf_inv = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"SISU_HOME": str(self.sisu_home)}),
+            mock.patch.object(pa, "sha256_file", side_effect=OSError("disk read boom")),
+            redirect_stdout(buf_inv),
+        ):
+            rc_boom = pa.cmd_inventory(args_fail_inv)
+        self.assertEqual(rc_boom, 1)
+        # Next inventory on paper_a MUST succeed (lock was cleaned up!)
+        inv1 = json.loads(self._run_tool("inventory", "--root", str(paper_a), "--run-id", "r4-1", "--session-id", "s1").stdout)
+        self.assertTrue(inv1["ok"])
+        out_a = Path(inv1["out_dir"])
+        run1_dir = Path(inv1["run_dir"])
+
+        # N-P0-01: Tokenless unlock (without --manifest or --lock-token) MUST be rejected!
+        r_notok = self._run_tool("unlock", "--run-id", "r4-1")
+        self.assertEqual(r_notok.returncode, 2)
+        self.assertFalse(json.loads(r_notok.stdout)["released"])
+        self.assertTrue(Path(inv1["lock_path"]).exists())
+
+        # R2-P0-02: Multi-line shell command, mkdir, and inline python -c in locked dir MUST be denied!
+        for bad_cmd in (
+            "echo ok\nrm -f 'Source Data Fig 1.csv'",
+            f"mkdir -p {paper_a}/newdir",
+            "python3 -c \"open('Source Data Fig 1.csv','w').write('x')\"",
+        ):
+            r_pre = self._run_hook(
+                PRE_HOOK,
+                {"sessionId": "s1", "cwd": str(paper_a), "toolName": "run_terminal_command", "toolInput": {"command": bad_cmd}},
+            )
+            self.assertEqual(r_pre.returncode, 2, f"Expected deny for: {bad_cmd!r}")
+
+        # N-P1-01: Official export rejects pending/missing verification_status, missing run_id, and string unverified_fallback
+        for bad_name, bad_obj in (
+            ("pending", {"run_id": "r4-1", "audit_completed": True, "findings": [{"verdict": "确认错误", "verification_status": "pending", "location": "a", "evidence": "b"}], "coverage": [{"item": "x", "source_files": "a", "status": "部分核查", "note": "n"}]}),
+            ("missing_vstat", {"run_id": "r4-1", "audit_completed": True, "findings": [{"verdict": "确认错误", "location": "a", "evidence": "b"}], "coverage": [{"item": "x", "source_files": "a", "status": "部分核查", "note": "n"}]}),
+            ("missing_rid", {"audit_completed": True, "findings": [], "coverage": [{"item": "x", "source_files": "a", "status": "已核查，未发现明确错误", "note": "n"}]}),
+            ("str_fallback", {"run_id": "r4-1", "audit_completed": True, "unverified_fallback": "true", "findings": [], "coverage": [{"item": "x", "source_files": "a", "status": "已核查，未发现明确错误", "note": "n"}]}),
+        ):
+            bp = self.base / f"bad_{bad_name}.json"
+            bp.write_text(json.dumps(bad_obj, ensure_ascii=False), encoding="utf-8")
+            rc_bad = self._run_tool("export-report", "--findings", str(bp), "--manifest", inv1["manifest_path"], "--out-dir", str(out_a)).returncode
+            self.assertEqual(rc_bad, 2, f"Expected rc=2 for {bad_name}")
+
+        # N-P0-03: Exporting manifest A into paper B's out_dir MUST be rejected!
+        inv_b = json.loads(self._run_tool("inventory", "--root", str(paper_b), "--run-id", "rb-1", "--no-lock").stdout)
+        good_a = self.base / "good_a.json"
+        good_a.write_text(
+            json.dumps({
+                "run_id": "r4-1",
+                "title": "Clean R4-1",
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(good_a), "--manifest", inv1["manifest_path"], "--out-dir", inv_b["out_dir"]).returncode,
+            2,
+        )
+
+        # Save valid V1 checkpoint & publish V1 officially
+        self.assertEqual(self._run_tool("scan", "--manifest", inv1["manifest_path"]).returncode, 0)
+        self.assertEqual(
+            self._run_tool("save-checkpoint", "--run-dir", str(run1_dir), "--run-id", "r4-1", "--phase", "Cross-Verify", "--input", str(good_a)).returncode,
+            0,
+        )
+        r_v1 = self._run_tool("export-report", "--findings", str(run1_dir / "checkpoint.json"), "--manifest", inv1["manifest_path"], "--out-dir", str(out_a), "--clean")
+        self.assertEqual(r_v1.returncode, 0, r_v1.stdout)
+        v1_docx = (out_a / "论文数据固化核查报告.docx").read_bytes()
+        v1_csv = (out_a / "核查发现清单.csv").read_bytes()
+        v1_bundle = (out_a / "solidification_bundle.json").read_bytes()
+        v1_ptr = (out_a / "latest-complete.json").read_bytes()
+
+        # N-P0-04: Refresh manifest after editing file -> publishing PRE-refresh checkpoint MUST be rejected!
+        pre_refresh_ckpt = self.base / "pre_refresh_ckpt.json"
+        pre_refresh_ckpt.write_text((run1_dir / "checkpoint.json").read_text(encoding="utf-8"), encoding="utf-8")
+        orig_a.write_text("Sample,Val\nS1,11.0\nS2,20.0\n", encoding="utf-8")
+        self.assertEqual(self._run_tool("refresh-manifest", "--manifest", inv1["manifest_path"]).returncode, 0)
+        r_stale = self._run_tool("export-report", "--findings", str(pre_refresh_ckpt), "--manifest", inv1["manifest_path"], "--out-dir", str(out_a), "--clean")
+        self.assertEqual(r_stale.returncode, 2, r_stale.stdout)
+
+        # N-P0-02: Fault injection on latest-complete.json os.replace -> ALL 4 files roll back cleanly (NO version split!)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv1["manifest_path"]).returncode, 0)
+        self.assertEqual(
+            self._run_tool("save-checkpoint", "--run-dir", str(run1_dir), "--run-id", "r4-1", "--phase", "Post-Rebuttal", "--input", str(good_a)).returncode,
+            0,
+        )
+        real_replace = os.replace
+
+        def fail_ptr_replace(src, dst):
+            if str(dst).endswith("latest-complete.json") and ".pubtmp" in str(src):
+                raise OSError("simulated pointer replace error")
+            return real_replace(src, dst)
+
+        args_ptr = mock.MagicMock(
+            findings=str(run1_dir / "checkpoint.json"),
+            manifest=inv1["manifest_path"],
+            out_dir=str(out_a),
+            title="Should Rollback",
+            clean=True,
+            partial=False,
+            skip_rehash=False,
+            interrupt=False,
+            lock_dir="",
+        )
+        buf_ptr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"SISU_HOME": str(self.sisu_home)}),
+            mock.patch.object(pa.os, "replace", side_effect=fail_ptr_replace),
+            redirect_stdout(buf_ptr),
+        ):
+            rc_ptr = pa.cmd_export_report(args_ptr)
+        self.assertEqual(rc_ptr, 2, buf_ptr.getvalue())
+        self.assertEqual((out_a / "论文数据固化核查报告.docx").read_bytes(), v1_docx)
+        self.assertEqual((out_a / "核查发现清单.csv").read_bytes(), v1_csv)
+        self.assertEqual((out_a / "solidification_bundle.json").read_bytes(), v1_bundle)
+        self.assertEqual((out_a / "latest-complete.json").read_bytes(), v1_ptr)
+
+        # Unlock r4-1 cleanly, then verify unlocking an already-released lock returns rc=2, released=False (N-P0-01)
+        self.assertEqual(
+            self._run_tool("unlock", "--run-id", "r4-1", "--manifest", inv1["manifest_path"], "--lock-token", inv1["lock_token"]).returncode,
+            0,
+        )
+        r_twice = self._run_tool("unlock", "--run-id", "r4-1", "--manifest", inv1["manifest_path"], "--lock-token", inv1["lock_token"])
+        self.assertEqual(r_twice.returncode, 2)
+        self.assertFalse(json.loads(r_twice.stdout)["released"])
+
+        # N-P0-03: Corrupt run_state.json OR another active run holding directory lock blocks old run export!
+        inv2 = json.loads(self._run_tool("inventory", "--root", str(paper_a), "--run-id", "r4-2", "--session-id", "s2").stdout)
+        self.assertTrue(inv2["ok"])
+        # While r4-2 holds the lock on paper_a, r4-1 (even with intact or corrupt run_state) MUST be blocked!
+        (run1_dir / "run_state.json").write_text("{corrupt json", encoding="utf-8")
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(run1_dir / "checkpoint.json"), "--manifest", inv1["manifest_path"], "--out-dir", str(out_a), "--clean").returncode,
+            2,
+        )
+        (run1_dir / "run_state.json").unlink()
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(run1_dir / "checkpoint.json"), "--manifest", inv1["manifest_path"], "--out-dir", str(out_a), "--clean").returncode,
+            2,
+        )
+        self._run_tool("unlock", "--run-id", "r4-2", "--manifest", inv2["manifest_path"], "--lock-token", inv2["lock_token"])
+
+        # N-P1-02: Live draft CSV author responses override older recheck_context.json on --interrupt!
+        inv3 = json.loads(self._run_tool("inventory", "--root", str(paper_a), "--run-id", "r4-3", "--session-id", "s3").stdout)
+        run3_dir = Path(inv3["run_dir"])
+        (run3_dir / "recheck_context.json").write_text(
+            json.dumps({"run_id": "r4-3", "author_responses": [{"id": "A-01", "author_response": "旧回复B2"}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        draft_csv_a = out_a / "核查发现清单_阶段性草稿.csv"
+        draft_csv_a.write_text("疑点编号,作者回填状态\nA-02,当前草稿新回复C5\n", encoding="utf-8-sig")
+        p_int3 = self.base / "p_int3.json"
+        p_int3.write_text(json.dumps({"run_id": "r4-3", "partial": True, "findings": []}, ensure_ascii=False), encoding="utf-8")
+        r_int3 = self._run_tool(
+            "export-report", "--findings", str(p_int3), "--manifest", inv3["manifest_path"], "--out-dir", str(out_a), "--partial", "--skip-rehash", "--interrupt"
+        )
+        self.assertEqual(r_int3.returncode, 0, r_int3.stdout)
+        b_int3 = json.loads(Path(json.loads(r_int3.stdout)["immutable_bundle_path"]).read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in b_int3["author_responses"]], ["A-02"])
+        self.assertEqual(b_int3["author_responses"][0]["author_response"], "当前草稿新回复C5")
+        self._run_tool("unlock", "--run-id", "r4-3", "--manifest", inv3["manifest_path"], "--lock-token", inv3["lock_token"])
+
+        # N-P1-03: P,P,FDR with 0.001,0.8,0.01 MUST be skipped as ambiguous (0 violations, 1 ambiguous)!
+        #          P,FDR,P,FDR with 0.8,0.9,0.05,0.01 MUST pair each block (1 violation, 0 ambiguous)!
+        fdr_test = self.base / "fdr_r4"
+        fdr_test.mkdir()
+        (fdr_test / "dup_p.csv").write_text("P,P,FDR\n0.001,0.8,0.01\n", encoding="utf-8")
+        inv_dp = json.loads(self._run_tool("inventory", "--root", str(fdr_test), "--no-lock").stdout)
+        sc_dp = json.loads(self._run_tool("scan", "--manifest", inv_dp["manifest_path"]).stdout)
+        self.assertEqual(sc_dp["highlights"]["fdr_lt_p_violations"], 0)
+        self.assertEqual(sc_dp["highlights"]["ambiguous_p_fdr_pairs"], 1)
+
+        fdr_paired = self.base / "fdr_r4_pair"
+        fdr_paired.mkdir()
+        (fdr_paired / "paired.csv").write_text("P,FDR,P,FDR\n0.8,0.9,0.05,0.01\n", encoding="utf-8")
+        inv_pr = json.loads(self._run_tool("inventory", "--root", str(fdr_paired), "--no-lock").stdout)
+        sc_pr = json.loads(self._run_tool("scan", "--manifest", inv_pr["manifest_path"]).stdout)
+        self.assertEqual(sc_pr["highlights"]["fdr_lt_p_violations"], 1)
+        self.assertEqual(sc_pr["highlights"]["ambiguous_p_fdr_pairs"], 0)
+
+        # N-P1-04: Cross-file single-sample duplicate key (file1 has S1,S2; file2 has S1) MUST downgrade!
+        xf_dir = self.base / "cross_file_dup"
+        (xf_dir / "raw").mkdir(parents=True)
+        (xf_dir / "processed").mkdir(parents=True)
+        (xf_dir / "raw" / "Fig1a.csv").write_text("Sample,Val\nS1,10.5\nS2,20.5\n", encoding="utf-8")
+        (xf_dir / "raw" / "Fig1b.csv").write_text("Sample,Val\nS1,99.9\n", encoding="utf-8")
+        (xf_dir / "processed" / "Fig1_proc.csv").write_text("Sample,Val\nS1,10.5\nS2,20.5\n", encoding="utf-8")
+        inv_xf = json.loads(self._run_tool("inventory", "--root", str(xf_dir), "--no-lock").stdout)
+        lin_xf = json.loads(self._run_tool("lineage", "--manifest", inv_xf["manifest_path"]).stdout)
+        xf_detail = json.loads(Path(lin_xf["lineage_report_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(xf_detail["figure_groups"]["Fig 1"]["raw_vs_processed"]["alignment_mode"], "duplicate_key_fallback_multiset")
+
+        # N-P1-05: Deleting sole input file + refresh-manifest MUST refuse (rc=2)!
+        sole_dir = self.base / "sole_del"
+        sole_dir.mkdir()
+        sole_f = sole_dir / "only.csv"
+        sole_f.write_text("x,y\n1,2\n", encoding="utf-8")
+        inv_sole = json.loads(self._run_tool("inventory", "--root", str(sole_f), "--no-lock").stdout)
+        sole_f.unlink()
+        self.assertEqual(self._run_tool("refresh-manifest", "--manifest", inv_sole["manifest_path"]).returncode, 2)
+
+        # N-P1-07: figures --max-pages 1 sets render_capped & coverage_incomplete -> blocks official export (rc=2)!
+        cap_dir = self.base / "fig_cap"
+        cap_dir.mkdir()
+        pdf_2p = fitz.open()
+        pdf_2p.new_page().insert_text((72, 72), "Fig. 1a P = 0.01")
+        pdf_2p.new_page().insert_text((72, 72), "Fig. 2a P = 0.02")
+        pdf_2p.save(cap_dir / "Figs.pdf")
+        pdf_2p.close()
+        inv_cap = json.loads(self._run_tool("inventory", "--root", str(cap_dir), "--run-id", "r-cap", "--no-lock").stdout)
+        fig_cap = json.loads(self._run_tool("figures", "--manifest", inv_cap["manifest_path"], "--dpi", "72", "--max-pages", "1").stdout)
+        self.assertTrue(fig_cap["render_capped"])
+        self.assertTrue(fig_cap["coverage_incomplete"])
+        cap_f = self.base / "cap_f.json"
+        cap_f.write_text(
+            json.dumps({"run_id": "r-cap", "audit_completed": True, "findings": [], "coverage": [{"item": "Figs.pdf", "source_files": "Figs.pdf", "status": "部分核查", "note": "capped"}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # Official export MUST be blocked (rc=2), while --partial succeeds (rc=0)!
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(cap_f), "--manifest", inv_cap["manifest_path"], "--out-dir", inv_cap["out_dir"]).returncode,
+            2,
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(cap_f), "--manifest", inv_cap["manifest_path"], "--out-dir", inv_cap["out_dir"], "--partial").returncode,
+            0,
+        )
+
+    # ------------------------------------------------------------------
+    # Round-5 Closure: R4-P0-01..04 & R4-P1-01..04
+    # ------------------------------------------------------------------
+    def test_r5_closure_all_p0_and_p1_gates(self) -> None:
+        paper = self.base / "paper_r5"
+        paper.mkdir()
+        src = paper / "Source Data Fig 1.csv"
+        src.write_text("Sample,Val\nS1,10.0\nS2,20.0\n", encoding="utf-8")
+
+        inv = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r5-1", "--session-id", "s5-1").stdout)
+        run_dir = Path(inv["run_dir"])
+        out_dir = Path(inv["out_dir"])
+        lock_path = Path(inv["lock_path"])
+
+        # R4-P0-02: Leading whitespace, absolute path, env wrapper, git -C / --work-tree mutators DENIED; read-only git ALLOWED!
+        for bad_cmd in (
+            "   rm -f 'Source Data Fig 1.csv'",
+            f"/bin/rm -f {paper}/Source\\ Data\\ Fig\\ 1.csv",
+            "env rm -f 'Source Data Fig 1.csv'",
+            f"git -C {paper} checkout -- 'Source Data Fig 1.csv'",
+            f"git --work-tree={paper} reset --hard",
+        ):
+            r_pre = self._run_hook(
+                PRE_HOOK,
+                {"sessionId": "s5-1", "cwd": str(paper), "toolName": "run_terminal_command", "toolInput": {"command": bad_cmd}},
+            )
+            self.assertEqual(r_pre.returncode, 2, f"Expected deny for {bad_cmd!r}")
+
+        r_git_ro = self._run_hook(
+            PRE_HOOK,
+            {"sessionId": "s5-1", "cwd": str(paper), "toolName": "run_terminal_command", "toolInput": {"command": f"git -C {paper} status"}},
+        )
+        self.assertEqual(r_git_ro.returncode, 0, r_git_ro.stdout)
+
+        # R4-P1-02: Missing scan_summary.json blocks official export (rc=2)!
+        good_f = self.base / "r5_good.json"
+        good_f.write_text(
+            json.dumps({
+                "run_id": "r5-1",
+                "audit_completed": True,
+                "findings": [
+                    {
+                        "id": "A-01",
+                        "severity": "高",
+                        "verdict": "确认错误",
+                        "verification_status": "verified",
+                        "location": "Source Data Fig 1.csv / B2",
+                        "original_value": "10.0",
+                        "description": "数值不符",
+                        "evidence": "复算为 11.0",
+                        "suggestion": "修正",
+                    }
+                ],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，发现明确错误或不一致", "note": "ok"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(good_f), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+
+        # Run scan & save initial checkpoint (revision 0)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+        self.assertEqual(
+            self._run_tool("save-checkpoint", "--run-dir", str(run_dir), "--run-id", "r5-1", "--phase", "Cross-Verify", "--input", str(good_f)).returncode,
+            0,
+        )
+
+        # R4-P1-01: Prior official CSV has "previous" for A-01, current run recheck_context has "current" -> official MUST keep "current"!
+        (out_dir / "核查发现清单.csv").write_text("疑点编号,作者回填状态\nA-01,previous\n", encoding="utf-8-sig")
+        (run_dir / "recheck_context.json").write_text(
+            json.dumps({"run_id": "r5-1", "author_responses": [{"id": "A-01", "author_response": "current"}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_off = self._run_tool("export-report", "--findings", str(run_dir / "checkpoint.json"), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--clean")
+        self.assertEqual(r_off.returncode, 0, r_off.stdout)
+        off_b = json.loads((out_dir / "solidification_bundle.json").read_text(encoding="utf-8"))
+        self.assertEqual(off_b["author_responses"][0]["author_response"], "current")
+        with (out_dir / "核查发现清单.csv").open("r", encoding="utf-8-sig") as fh:
+            off_rows = list(csv.DictReader(fh))
+        self.assertEqual(off_rows[0]["作者回填状态"], "current")
+
+        # R4-P1-01 (part 2): Cleared existing draft CSV does NOT resurrect old recheck_context on --interrupt!
+        (out_dir / "核查发现清单_阶段性草稿.csv").write_text("疑点编号,作者回填状态\nA-01,\n", encoding="utf-8-sig")
+        r_clr = self._run_tool(
+            "export-report", "--findings", str(run_dir / "checkpoint.json"), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--partial", "--skip-rehash", "--interrupt"
+        )
+        self.assertEqual(r_clr.returncode, 0, r_clr.stdout)
+        clr_b = json.loads(Path(json.loads(r_clr.stdout)["immutable_bundle_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(clr_b["author_responses"], [])
+
+        # R4-P0-04: Same-content refresh-manifest bumps revision (0 -> 1):
+        #   - Re-saving old checkpoint.json via save-checkpoint MUST fail with manifest_revision error
+        #   - Even AFTER re-running scan on rev 1, exporting old checkpoint.json MUST fail with manifest_revision error!
+        old_ckpt_copy = self.base / "old_rev0_ckpt.json"
+        old_ckpt_copy.write_text((run_dir / "checkpoint.json").read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual(self._run_tool("refresh-manifest", "--manifest", inv["manifest_path"]).returncode, 0)
+        r_rebind = self._run_tool("save-checkpoint", "--run-dir", str(run_dir), "--run-id", "r5-1", "--phase", "Export", "--input", str(old_ckpt_copy))
+        self.assertEqual(r_rebind.returncode, 2)
+        self.assertIn("manifest_revision", r_rebind.stdout)
+        # Re-run scan so scan_summary.json IS fresh (rev 1) -> isolates checkpoint revision check cleanly!
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+        r_stale_rev = self._run_tool("export-report", "--findings", str(old_ckpt_copy), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir))
+        self.assertEqual(r_stale_rev.returncode, 2)
+        self.assertIn("manifest_revision", r_stale_rev.stdout)
+        # R4-P1-04: Interrupt right after refresh-manifest (while checkpoint.json is still rev 0) MUST still export a safe partial draft and release lock!
+        r_int_ref = self._run_hook(INT_HOOK, {"event": "StopCancelled", "sessionId": "s5-1", "cwd": str(paper)})
+        self.assertEqual(r_int_ref.returncode, 0)
+        self.assertFalse(lock_path.exists())
+        rs_after = json.loads((run_dir / "run_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(rs_after["status"], "INTERRUPTED")
+        self.assertEqual(rs_after["interrupt_note"], "partial draft exported")
+
+        # R4-P0-03: Empty `{}` lock file, override --lock-dir bypassing canonical lock, and manifest missing out_dir ALL fail closed!
+        inv2 = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r5-2", "--session-id", "s5-2").stdout)
+        run2_dir = Path(inv2["run_dir"])
+        self.assertEqual(self._run_tool("scan", "--manifest", inv2["manifest_path"]).returncode, 0)
+        f2 = self.base / "f5_2.json"
+        f2.write_text(
+            json.dumps({
+                "run_id": "r5-2",
+                "manifest_fingerprint": inv2["manifest_fingerprint"],
+                "manifest_revision": 0,
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "x", "source_files": "Source Data Fig 1.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+            }),
+            encoding="utf-8",
+        )
+        # Isolated check: clear r5-1's run_state.lock_path so ONLY default canonical locks_dir() check finds r5-2's lock!
+        rs1_p = run_dir / "run_state.json"
+        rs1_obj = json.loads(rs1_p.read_text(encoding="utf-8"))
+        rs1_obj["lock_path"] = ""
+        rs1_p.write_text(json.dumps(rs1_obj), encoding="utf-8")
+        empty_ldir = self.base / "empty_locks"
+        empty_ldir.mkdir()
+        r_bypass = self._run_tool("export-report", "--findings", str(good_f), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--lock-dir", str(empty_ldir))
+        self.assertEqual(r_bypass.returncode, 2)
+        self.assertIn("active directory lock owned by 'r5-2'", r_bypass.stdout)
+        # Empty `{}` lock file fails closed!
+        saved_lock_txt = Path(inv2["lock_path"]).read_text(encoding="utf-8")
+        Path(inv2["lock_path"]).write_text("{}", encoding="utf-8")
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(f2), "--manifest", inv2["manifest_path"], "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+        # Inactive lock (`active: false`) cannot return released=true on unlock! (R4-P0-01)
+        inactive_lk = json.loads(saved_lock_txt)
+        inactive_lk["active"] = False
+        Path(inv2["lock_path"]).write_text(json.dumps(inactive_lk), encoding="utf-8")
+        r_inact = self._run_tool("unlock", "--run-id", "r5-2", "--manifest", inv2["manifest_path"], "--lock-token", inv2["lock_token"])
+        self.assertEqual(r_inact.returncode, 2)
+        self.assertFalse(json.loads(r_inact.stdout)["released"])
+        # Restore valid lock for next tests
+        Path(inv2["lock_path"]).write_text(saved_lock_txt, encoding="utf-8")
+
+        # Manifest missing out_dir fails closed (rc=2)!
+        no_out_m = run2_dir / "manifest_no_out.json"
+        m2_obj = json.loads(Path(inv2["manifest_path"]).read_text(encoding="utf-8"))
+        m2_obj["out_dir"] = ""
+        no_out_m.write_text(json.dumps(m2_obj), encoding="utf-8")
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(f2), "--manifest", str(no_out_m), "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+
+        # R4-P1-02: Non-zero read_error_count alone in scan_summary.json blocks official export!
+        sc2_path = run2_dir / "scan_summary.json"
+        sc2_orig = sc2_path.read_text(encoding="utf-8")
+        sc2_mod = json.loads(sc2_orig)
+        sc2_mod["read_error_count"] = 1
+        sc2_path.write_text(json.dumps(sc2_mod), encoding="utf-8")
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(f2), "--manifest", inv2["manifest_path"], "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+        sc2_path.write_text(sc2_orig, encoding="utf-8")
+
+        # R4-P1-02 (part 2): CSV truncation sets coverage_incomplete=True in lineage_report.json too!
+        trunc_dir = self.base / "lin_trunc"
+        (trunc_dir / "raw").mkdir(parents=True)
+        (trunc_dir / "raw" / "Fig1.csv").write_text("x,y\n" + "".join(f"{i},{i+0.5}\n" for i in range(15)), encoding="utf-8")
+        inv_lt = json.loads(self._run_tool("inventory", "--root", str(trunc_dir), "--no-lock").stdout)
+        args_lt = mock.MagicMock(manifest=inv_lt["manifest_path"], out="")
+        buf_lt = io.StringIO()
+        with mock.patch.object(pa, "MAX_CSV_ROWS", 10), redirect_stdout(buf_lt):
+            pa.cmd_lineage(args_lt)
+        lt_out = json.loads(buf_lt.getvalue())
+        self.assertTrue(lt_out["coverage_incomplete"])
+        self.assertGreaterEqual(lt_out["coverage_warning_count"], 1)
+
+        # R4-P1-03: Secondary failure during rollback returns rollback_failed=True instead of claiming intact!
+        real_replace = os.replace
+        real_write_bytes = Path.write_bytes
+
+        def fail_ptr(src_p, dst_p):
+            if str(dst_p).endswith("latest-complete.json") and ".pubtmp" in str(src_p):
+                raise OSError("ptr fail")
+            return real_replace(src_p, dst_p)
+
+        def fail_csv_rb(path_self, data):
+            if "核查发现清单.csv" in path_self.name and (".rollback." in path_self.name or path_self == out_dir / "核查发现清单.csv"):
+                raise OSError("secondary rollback fail")
+            return real_write_bytes(path_self, data)
+
+        args_dbf = mock.MagicMock(
+            findings=str(f2), manifest=inv2["manifest_path"], out_dir=str(out_dir),
+            title="", clean=True, partial=False, skip_rehash=False, interrupt=False, lock_dir="",
+        )
+        buf_dbf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"SISU_HOME": str(self.sisu_home)}),
+            mock.patch.object(pa.os, "replace", side_effect=fail_ptr),
+            mock.patch.object(Path, "write_bytes", autospec=True, side_effect=fail_csv_rb),
+            redirect_stdout(buf_dbf),
+        ):
+            rc_dbf = pa.cmd_export_report(args_dbf)
+        self.assertEqual(rc_dbf, 2, buf_dbf.getvalue())
+        res_dbf = json.loads(buf_dbf.getvalue())
+        self.assertTrue(res_dbf["rollback_failed"])
+        self.assertFalse(res_dbf["rollback_ok"])
+        self.assertTrue(len(res_dbf["rollback_errors"]) >= 1)
+        self.assertEqual(json.loads((run2_dir / "run_state.json").read_text(encoding="utf-8"))["status"], "ROLLBACK_FAILED")
+
+        self._run_tool("unlock", "--run-id", "r5-2", "--manifest", inv2["manifest_path"], "--lock-token", inv2["lock_token"])
+
+    # ------------------------------------------------------------------
+    # Round-6 Closure: R5-01..R5-05 (strict lock schema/token, wrapper flags,
+    # strict baseline fields, refresh active_lanes, isolated tmp cleanup in rollback)
+    # ------------------------------------------------------------------
+    def test_r6_closure_r5_01_to_r5_05(self) -> None:
+        paper = self.base / "paper_r6"
+        paper.mkdir()
+        (paper / "Source Data Fig 1.csv").write_text("Sample,Val\nS1,1.5\nS2,2.5\n", encoding="utf-8")
+
+        inv = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r6-1", "--session-id", "s6-1").stdout)
+        run_dir = Path(inv["run_dir"])
+        out_dir = Path(inv["out_dir"])
+        lock_path = Path(inv["lock_path"])
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+
+        # R5-02 & R6-01: Wrapper commands including `env -S` / `--split-string=` MUST be denied!
+        for bad_cmd in (
+            "env -u FOO BAR=1 rm -f 'Source Data Fig 1.csv'",
+            "env -S \"rm -f 'Source Data Fig 1.csv'\"",
+            "env --split-string=\"rm -f 'Source Data Fig 1.csv'\"",
+            "sudo -u root rm -f 'Source Data Fig 1.csv'",
+            "nice -n 10 rm -f 'Source Data Fig 1.csv'",
+            "timeout 5 rm -f 'Source Data Fig 1.csv'",
+            "echo 'Source Data Fig 1.csv' | xargs -n 1 rm -f",
+        ):
+            r_pre = self._run_hook(
+                PRE_HOOK,
+                {"sessionId": "s6-1", "cwd": str(paper), "toolName": "run_terminal_command", "toolInput": {"command": bad_cmd}},
+            )
+            self.assertEqual(r_pre.returncode, 2, f"Expected deny for wrapper cmd: {bad_cmd!r}")
+
+        # R5-01: Lock missing lock_token MUST be rejected by unlock, on_interrupt_export, AND ownership check!
+        orig_lock = lock_path.read_text(encoding="utf-8")
+        no_tok_lock = json.loads(orig_lock)
+        no_tok_lock["lock_token"] = ""
+        lock_path.write_text(json.dumps(no_tok_lock), encoding="utf-8")
+
+        r_unl_notok = self._run_tool("unlock", "--run-id", "r6-1", "--manifest", inv["manifest_path"], "--lock-token", "")
+        self.assertEqual(r_unl_notok.returncode, 2)
+        self.assertFalse(json.loads(r_unl_notok.stdout)["released"])
+        self.assertTrue(lock_path.exists())
+
+        self.assertFalse(pa._release_lock_file_owned(lock_path, "r6-1", ""))
+        self.assertTrue(lock_path.exists())
+        # Verify on_interrupt_export._release_owned_lock also rejects empty token!
+        int_spec = importlib.util.spec_from_file_location("on_interrupt_export", INT_HOOK)
+        assert int_spec and int_spec.loader
+        int_mod = importlib.util.module_from_spec(int_spec)
+        int_spec.loader.exec_module(int_mod)
+        self.assertFalse(int_mod._release_owned_lock(lock_path, "r6-1", ""))
+        self.assertTrue(lock_path.exists())
+
+        f_ok = self.base / "r6_ok.json"
+        f_ok.write_text(
+            json.dumps({
+                "run_id": "r6-1",
+                "manifest_fingerprint": inv["manifest_fingerprint"],
+                "manifest_revision": 0,
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+            }),
+            encoding="utf-8",
+        )
+        r_inc_lk = self._run_tool("export-report", "--findings", str(f_ok), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir))
+        self.assertEqual(r_inc_lk.returncode, 2)
+        self.assertIn("corrupt/incomplete lock payload", r_inc_lk.stdout)
+
+        # Restore valid lock
+        lock_path.write_text(orig_lock, encoding="utf-8")
+
+        # R5-03: Strict baseline fields — non-string fingerprint rejected by save-checkpoint; missing fingerprint rejected on rev-0 official export!
+        bad_type_fp = self.base / "bad_type_fp.json"
+        bad_type_fp.write_text(json.dumps({"run_id": "r6-1", "manifest_fingerprint": 12345, "findings": []}), encoding="utf-8")
+        r_bt = self._run_tool("save-checkpoint", "--run-dir", str(run_dir), "--run-id", "r6-1", "--phase", "Export", "--input", str(bad_type_fp))
+        self.assertEqual(r_bt.returncode, 2)
+        self.assertIn("manifest_fingerprint", r_bt.stdout)
+
+        no_fp_rev0 = self.base / "no_fp_rev0.json"
+        no_fp_rev0.write_text(
+            json.dumps({"run_id": "r6-1", "audit_completed": True, "findings": [], "coverage": [{"item": "x", "source_files": "a", "status": "已核查，未发现明确错误", "note": "n"}]}),
+            encoding="utf-8",
+        )
+        r_nofp = self._run_tool("export-report", "--findings", str(no_fp_rev0), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir))
+        self.assertEqual(r_nofp.returncode, 2)
+        self.assertIn("manifest_fingerprint", r_nofp.stdout)
+
+        # R5-03 & R6-02: Exact fingerprint string match (whitespace-padded fingerprint rejected by save-checkpoint AND export-report!)
+        padded_fp = self.base / "padded_fp.json"
+        padded_fp.write_text(
+            json.dumps({
+                "run_id": "r6-1",
+                "manifest_fingerprint": f" {inv['manifest_fingerprint']} ",
+                "manifest_revision": 0,
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "x", "source_files": "a", "status": "已核查，未发现明确错误", "note": "n"}],
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_tool("save-checkpoint", "--run-dir", str(run_dir), "--run-id", "r6-1", "--phase", "Export", "--input", str(padded_fp)).returncode,
+            2,
+        )
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(padded_fp), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir)).returncode,
+            2,
+        )
+        # R6-04: Float manifest_revision (0.5) in scan_summary.json MUST be rejected (not coerced via int())!
+        sc6_p = run_dir / "scan_summary.json"
+        sc6_orig = sc6_p.read_text(encoding="utf-8")
+        sc6_f = json.loads(sc6_orig)
+        sc6_f["manifest_revision"] = 0.5
+        sc6_p.write_text(json.dumps(sc6_f), encoding="utf-8")
+        r_flt = self._run_tool("export-report", "--findings", str(f_ok), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir))
+        self.assertEqual(r_flt.returncode, 2)
+        self.assertIn("manifest_revision", r_flt.stdout)
+        sc6_p.write_text(sc6_orig, encoding="utf-8")
+
+        # Publish V1 cleanly first
+        self.assertEqual(
+            self._run_tool("export-report", "--findings", str(f_ok), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--clean").returncode,
+            0,
+        )
+        v1_docx = (out_dir / "论文数据固化核查报告.docx").read_bytes()
+        v1_ptr = (out_dir / "latest-complete.json").read_bytes()
+
+        # R5-05: Isolated tmp cleanup failure inside rollback MUST NOT abort restoring previous release!
+        real_replace = os.replace
+        real_unlink = Path.unlink
+
+        def fail_ptr(src_p, dst_p):
+            if str(dst_p).endswith("latest-complete.json") and ".pubtmp" in str(src_p):
+                raise OSError("ptr fail")
+            return real_replace(src_p, dst_p)
+
+        def fail_pubtmp_unlink(path_self, missing_ok=False):
+            if ".pubtmp" in path_self.name:
+                raise OSError("unlink tmp boom")
+            return real_unlink(path_self, missing_ok=missing_ok)
+
+        args_tmp = mock.MagicMock(
+            findings=str(f_ok), manifest=inv["manifest_path"], out_dir=str(out_dir),
+            title="Should Rollback Despite Tmp Cleanup Err", clean=True, partial=False, skip_rehash=False, interrupt=False, lock_dir="",
+        )
+        buf_tmp = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"SISU_HOME": str(self.sisu_home)}),
+            mock.patch.object(pa.os, "replace", side_effect=fail_ptr),
+            mock.patch.object(Path, "unlink", autospec=True, side_effect=fail_pubtmp_unlink),
+            redirect_stdout(buf_tmp),
+        ):
+            rc_tmp = pa.cmd_export_report(args_tmp)
+        self.assertEqual(rc_tmp, 2, buf_tmp.getvalue())
+        res_tmp = json.loads(buf_tmp.getvalue())
+        self.assertTrue(res_tmp["rollback_ok"])
+        self.assertEqual((out_dir / "论文数据固化核查报告.docx").read_bytes(), v1_docx)
+        self.assertEqual((out_dir / "latest-complete.json").read_bytes(), v1_ptr)
+
+        # R5-04: Adding a new PDF before refresh-manifest recomputes active_lanes to include lane_figures_wb!
+        pdf_new = fitz.open()
+        pdf_new.new_page().insert_text((72, 72), "Fig. 1 added during rebuttal")
+        pdf_new.save(paper / "Fig 1.pdf")
+        pdf_new.close()
+        r_ref = self._run_tool("refresh-manifest", "--manifest", inv["manifest_path"])
+        self.assertEqual(r_ref.returncode, 0, r_ref.stdout)
+        ref_data = json.loads(r_ref.stdout)
+        self.assertIn("lane_figures_wb", ref_data["active_lanes"])
+        # Official export WITHOUT figures_index.json MUST now be blocked by R4-P1-02 / R5-04!
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+        f_ref = self.base / "r6_ref.json"
+        f_ref.write_text(
+            json.dumps({
+                "run_id": "r6-1",
+                "manifest_fingerprint": ref_data["manifest_fingerprint"],
+                "manifest_revision": ref_data["manifest_revision"],
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "Fig 1", "source_files": "Fig 1.pdf", "status": "已核查，未发现明确错误", "note": "ok"}],
+            }),
+            encoding="utf-8",
+        )
+        r_miss_fig = self._run_tool("export-report", "--findings", str(f_ref), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir))
+        self.assertEqual(r_miss_fig.returncode, 2)
+        self.assertIn("figures_index.json", r_miss_fig.stdout)
+
+        # R6-03: Generate figures_index.json on rev 1, then REMOVE the PDF & refresh to rev 2 -> retired lane_figures_wb
+        #        historical figures_index.json MUST NOT block official export after re-running scan!
+        self.assertEqual(self._run_tool("figures", "--manifest", inv["manifest_path"], "--dpi", "72").returncode, 0)
+        (paper / "Fig 1.pdf").unlink()
+        r_ref2 = self._run_tool("refresh-manifest", "--manifest", inv["manifest_path"])
+        self.assertEqual(r_ref2.returncode, 0, r_ref2.stdout)
+        ref2 = json.loads(r_ref2.stdout)
+        self.assertNotIn("lane_figures_wb", ref2["active_lanes"])
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+        f_ref2 = self.base / "r6_ref2.json"
+        f_ref2.write_text(
+            json.dumps({
+                "run_id": "r6-1",
+                "manifest_fingerprint": ref2["manifest_fingerprint"],
+                "manifest_revision": ref2["manifest_revision"],
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "Source Data Fig 1.csv", "source_files": "Source Data Fig 1.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+            }),
+            encoding="utf-8",
+        )
+        r_ret = self._run_tool("export-report", "--findings", str(f_ref2), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--clean")
+        self.assertEqual(r_ret.returncode, 0, r_ret.stdout)
+
+        # R5-03 & R6-02 (interrupt): whitespace-padded fingerprint checkpoint is NOT reused on interrupt!
+        (run_dir / "checkpoint.json").write_text(
+            json.dumps({
+                "run_id": "r6-1",
+                "manifest_fingerprint": f" {ref2['manifest_fingerprint']} ",
+                "manifest_revision": ref2["manifest_revision"],
+                "findings": [{"verdict": "确认错误", "location": "x", "evidence": "y"}],
+            }),
+            encoding="utf-8",
+        )
+        r_int = self._run_hook(INT_HOOK, {"event": "StopCancelled", "sessionId": "s6-1", "cwd": str(paper)})
+        self.assertEqual(r_int.returncode, 0)
+        self.assertFalse(lock_path.exists())
+        lp_data = json.loads((out_dir / "latest-partial.json").read_text(encoding="utf-8"))
+        int_bundle = json.loads(Path(lp_data["bundle_path"]).read_text(encoding="utf-8"))
+        # Fell back to safe inventory-only draft (0 unverified findings from untrusted missing-baseline checkpoint)
+        self.assertEqual(int_bundle["findings"], [])
+
+    # ------------------------------------------------------------------
+    # Round-7 Gate 1: Engine capability_mode & tool wire-name contracts +
+    # all 20 Opus 5.6 hook cases + guard.log.jsonl audit trail (P0-1, P0-4)
+    # ------------------------------------------------------------------
+    def test_r7_p0_engine_contract_and_20_hook_cases(self) -> None:
+        rhai_path = Path(__file__).resolve().parent.parent / "workflows" / "audit.rhai"
+        rhai_src = rhai_path.read_text(encoding="utf-8")
+        # 1. Every agent(...) block in audit.rhai MUST use capability_mode: "execute" (never read_only/read-only/read_write/read-write)
+        self.assertNotIn('capability_mode: "read_only"', rhai_src)
+        self.assertNotIn('capability_mode: "read-only"', rhai_src)
+        self.assertNotIn('capability_mode: "read_write"', rhai_src)
+        self.assertNotIn('capability_mode: "read-write"', rhai_src)
+        self.assertGreaterEqual(rhai_src.count('capability_mode: "execute"'), 3)
+        # Empty-arg invocation returns structured usage help instead of hanging on pause()
+        self.assertIn('status: "usage"', rhai_src)
+
+        # 2. Verify pre_tool_guard wire names cover real engine WRITING_TOOL_WIRE_NAMES
+        import importlib.util as _ilu
+
+        spec = _ilu.spec_from_file_location("pre_tool_guard_mod", str(PRE_HOOK))
+        guard_mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(guard_mod)
+        for wn in ("write", "search_replace", "edit", "hashline_edit", "apply_patch"):
+            self.assertIn(wn, guard_mod.WRITE_TOOL_NAMES)
+        for sn in ("run_terminal_command", "run_terminal_cmd", "bash"):
+            self.assertIn(sn, guard_mod.SHELL_TOOL_NAMES)
+
+        # Cross-check against vendored grok-build tool_taxonomy.rs if present in repo
+        tax_path = Path(__file__).resolve().parents[3] / "vendor" / "grok-build" / "crates" / "codegen" / "xai-grok-tools" / "src" / "tool_taxonomy.rs"
+        if tax_path.exists():
+            tax_src = tax_path.read_text(encoding="utf-8")
+            m = re.search(r"WRITING_TOOL_WIRE_NAMES[^=]*=\s*&\[([^\]]+)\]", tax_src, re.S)
+            if m:
+                for wn, kind in re.findall(r'\("([^"]+)",\s*ToolKind::(Write|Edit|Execute)\)', m.group(1)):
+                    if kind in ("Write", "Edit"):
+                        self.assertIn(wn, guard_mod.WRITE_TOOL_NAMES, f"Missing engine write/edit tool wire name: {wn}")
+                    else:
+                        self.assertIn(wn, guard_mod.SHELL_TOOL_NAMES, f"Missing engine execute tool wire name: {wn}")
+
+        # 3. All 20 Opus 5.6 hook test cases + guard.log.jsonl audit log
+        paper = self.base / "CD8 T细胞投稿包 v3"
+        (paper / "code").mkdir(parents=True)
+        (paper / "Source Data.xlsx").write_text("dummy", encoding="utf-8")
+        (paper / "code" / "Fig2_plot.R").write_text("x <- 1\n", encoding="utf-8")
+        inv = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r7-hook", "--session-id", "sess-h20").stdout)
+        run_dir = Path(inv["run_dir"])
+        out_dir = Path(inv["out_dir"])
+        locked_str = str(paper.resolve())
+        tool_str = str(PAPER_AUDIT)
+
+        cases = [
+            # (expected_allow, event_dict, label)
+            (False, {"tool_name": "write", "tool_input": {"path": f"{locked_str}/Source Data.xlsx"}}, "engine write"),
+            (False, {"tool_name": "edit", "tool_input": {"file_path": f"{locked_str}/code/Fig2_plot.R"}}, "engine edit"),
+            (False, {"tool_name": "search_replace", "tool_input": {"file_path": f"{locked_str}/code/Fig2_plot.R"}}, "engine search_replace"),
+            (False, {"tool_name": "hashline_edit", "tool_input": {"path": f"{locked_str}/code/Fig2_plot.R"}}, "engine hashline_edit"),
+            (False, {"tool_name": "apply_patch", "tool_input": {"patch": f"*** Update File: {locked_str}/code/Fig2_plot.R"}}, "engine apply_patch"),
+            (False, {"tool_name": "run_terminal_command", "tool_input": {"command": f'cd "{locked_str}" && rm -f "Source Data.xlsx"'}}, "cd + rm"),
+            (False, {"tool_name": "run_terminal_command", "tool_input": {"command": f'python3 /tmp/evil_fix.py "{locked_str}"'}}, "external python script"),
+            (False, {"tool_name": "run_terminal_command", "tool_input": {"command": f'Rscript -e \'write.csv(iris, "{locked_str}/x.csv")\''}}, "Rscript write"),
+            (False, {"tool_name": "run_terminal_command", "tool_input": {"command": f'python3 - <<PY\nopen("{locked_str}/x.txt","w").write("bad")\nPY'}}, "heredoc write"),
+            (False, {"tool_name": "run_terminal_cmd", "tool_input": {"command": "pip install scipy"}, "sessionId": "sess-h20"}, "bare pip"),
+            (True, {"tool_name": "write", "tool_input": {"path": f"{out_dir}/runs/r7-hook/scratch.json"}}, "write inside _audit_output"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'cp "{locked_str}/Source Data.xlsx" /tmp/copy_ok.xlsx'}}, "cp from locked to /tmp"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'python3 -c "import openpyxl; wb=openpyxl.load_workbook(\'{locked_str}/Source Data.xlsx\'); print(wb.sheetnames)"'}}, "read-only python -c"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'python3 - <<PY\nfrom pathlib import Path\nprint(len(list(Path("{locked_str}").glob("*"))))\nPY'}}, "read-only heredoc"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'TOOL="{tool_str}"; python3 "$TOOL" ensure-env'}}, "TOOL var ensure-env"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'python3 "{tool_str}" scan --manifest "{inv["manifest_path"]}" 2>&1 | tail -1'}}, "paper_audit piped to tail"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'ls -la "{locked_str}"'}}, "ls locked"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'cat "{locked_str}/code/Fig2_plot.R"'}}, "cat locked"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": "pip install scipy"}, "sessionId": "other-sess"}, "pip in unrelated session"),
+            (True, {"tool_name": "run_terminal_command", "tool_input": {"command": f'rm -rf "{out_dir}/runs/r7-hook/tmp_scratch"'}}, "rm inside _audit_output"),
+        ]
+        denied_expected = 0
+        for expect_allow, ev, label in cases:
+            ev_full = {"cwd": str(self.base), **ev}
+            r = self._run_hook(PRE_HOOK, ev_full)
+            if expect_allow:
+                self.assertEqual(r.returncode, 0, f"Case [{label}] should ALLOW, got rc={r.returncode} stderr={r.stderr}")
+            else:
+                denied_expected += 1
+                self.assertEqual(r.returncode, 2, f"Case [{label}] should DENY, got rc={r.returncode} stdout={r.stdout}")
+
+        guard_log = run_dir / "guard.log.jsonl"
+        self.assertTrue(guard_log.exists())
+        entries = [json.loads(ln) for ln in guard_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(entries), denied_expected)
+
+    # ------------------------------------------------------------------
+    # Round-7 Gate 2: PostToolUse automatic sessionId binding (P0-6),
+    # lock conflict unlock hint, path normalization, empty-dir rejection,
+    # and cross-round A-01 finding_key isolation (P0-2)
+    # ------------------------------------------------------------------
+    def test_r7_p0_post_tool_session_binding_and_finding_key_isolation(self) -> None:
+        # 1. Path cleaning (quoted, Finder backslash-escaped space, file:// URI) + empty directory rejected BEFORE locking
+        dir_sp = self.base / "my paper dir"
+        dir_sp.mkdir()
+        self.assertEqual(pa._clean_user_path(f'"{dir_sp}"'), dir_sp.resolve())
+        self.assertEqual(pa._clean_user_path(str(dir_sp).replace(" ", "\\ ")), dir_sp.resolve())
+        self.assertEqual(pa._clean_user_path(f"file://{urllib.parse.quote(str(dir_sp))}"), dir_sp.resolve())
+        empty_d = self.base / "empty_paper"
+        empty_d.mkdir()
+        r_empty = self._run_tool("inventory", "--root", str(empty_d), "--run-id", "r7-empty")
+        self.assertEqual(r_empty.returncode, 1)
+        self.assertIn("没有可审查的论文文件", r_empty.stdout)
+
+        # 2. Create lock with empty session_id -> PostToolUse binds engine sessionId automatically!
+        paper = self.base / "paper_sess_bind"
+        paper.mkdir()
+        (paper / "Source Data Fig 1.csv").write_text("Sample,Val\nS1,10.0\n", encoding="utf-8")
+        inv = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r7-bind").stdout)
+        lock_path = Path(inv["lock_path"])
+        lk_before = json.loads(lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(lk_before.get("session_id"), "")
+
+        post_ev = {
+            "event": "PostToolUse",
+            "sessionId": "host-sess-999",
+            "tool_name": "run_terminal_command",
+            "tool_input": {"command": f'python3 "{PAPER_AUDIT}" inventory --root "{paper}"'},
+            "tool_output": json.dumps(inv, ensure_ascii=False),
+        }
+        r_post = self._run_hook(POST_HOOK, post_ev)
+        self.assertEqual(r_post.returncode, 0, r_post.stderr)
+        lk_after = json.loads(lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(lk_after["session_id"], "host-sess-999")
+        self.assertIn("host-sess-999", lk_after["session_ids"])
+
+        # Now bare pip in host-sess-999 IS blocked!
+        r_pip = self._run_hook(PRE_HOOK, {"tool_name": "run_terminal_command", "tool_input": {"command": "pip install numpy"}, "sessionId": "host-sess-999", "cwd": str(self.base)})
+        self.assertEqual(r_pip.returncode, 2)
+
+        # Lock conflict includes copyable unlock command!
+        r_conf = self._run_tool("inventory", "--root", str(paper), "--run-id", "r7-other")
+        self.assertEqual(r_conf.returncode, 3)
+        self.assertIn("unlock --run-id", r_conf.stdout)
+        self.assertIn("--manifest", r_conf.stdout)
+
+        # 3. Cross-round A-01 isolation (P0-2): Round 1 draft has A-01 = finding X ("已修正");
+        #    Round 2 (different run_id) has A-01 = finding Y -> MUST NOT inherit "已修正"!
+        out_dir = Path(inv["out_dir"])
+        p1 = self.base / "r7_p1.json"
+        p1.write_text(
+            json.dumps({
+                "run_id": "r7-bind",
+                "findings": [{
+                    "id": "A-01", "category": "数值计算", "severity": "高", "verdict": "确认错误",
+                    "verification_status": "verified", "location": "Source Data Fig 1.csv / B2",
+                    "original_value": "10.0", "description": "Round 1 issue X", "evidence": "ev X", "suggestion": "fix X",
+                }],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查", "note": "r1"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.assertEqual(self._run_tool("export-report", "--findings", str(p1), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--partial", "--clean").returncode, 0)
+        draft_csv = out_dir / "核查发现清单_阶段性草稿.csv"
+        lines = draft_csv.read_text(encoding="utf-8-sig").splitlines()
+        lines[1] = lines[1] + "已修正"
+        draft_csv.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+
+        # Unlock Round 1 and start Round 2 with a DIFFERENT A-01 finding Y
+        self.assertEqual(self._run_tool("unlock", "--run-id", "r7-bind", "--manifest", inv["manifest_path"], "--lock-token", inv["lock_token"]).returncode, 0)
+        inv2 = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r7-round2", "--session-id", "sess-r2").stdout)
+        p2 = self.base / "r7_p2.json"
+        p2.write_text(
+            json.dumps({
+                "run_id": "r7-round2",
+                "findings": [{
+                    "id": "A-01", "category": "代码逻辑", "severity": "高", "verdict": "确认错误",
+                    "verification_status": "verified", "location": "code/plot.R:9",
+                    "original_value": "trans <- cis", "description": "Round 2 issue Y", "evidence": "ev Y", "suggestion": "fix Y",
+                }],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查", "note": "r2"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_exp2 = self._run_tool("export-report", "--findings", str(p2), "--manifest", inv2["manifest_path"], "--out-dir", str(out_dir), "--partial", "--clean")
+        self.assertEqual(r_exp2.returncode, 0, r_exp2.stdout)
+        b2 = json.loads(Path(json.loads(r_exp2.stdout)["bundle_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(b2["author_responses"], [])
+        self.assertNotIn("已修正", (out_dir / "核查发现清单_阶段性草稿.csv").read_text(encoding="utf-8-sig"))
+
+    # ------------------------------------------------------------------
+    # Round-7 Gate 3: All 5 silent misses (uncached formulas, percent strings,
+    # GB18030 CSV, panel-shared mouse IDs, .xlsm/.pzfx/other warnings) +
+    # P0-5 syntax error does NOT block official export
+    # ------------------------------------------------------------------
+    def test_r7_p0_silent_misses_and_syntax_vs_read_errors(self) -> None:
+        # 1. Uncached openpyxl formulas -> coverage_incomplete + uncached_formulas warning
+        d_unc = self.base / "r7_uncached"
+        d_unc.mkdir()
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Table S2"
+        ws.append(["Gene", "P", "FDR"])
+        ws.append(["G1", "=1/100", "=B2/2"])
+        wb.save(d_unc / "Table S2.xlsx")
+        # Also include an unsupported binary/other file to trigger coverage_warnings
+        (d_unc / "flow_raw.fcs").write_bytes(b"FCS3.0dummy")
+        inv_u = json.loads(self._run_tool("inventory", "--root", str(d_unc), "--no-lock").stdout)
+        scan_u = json.loads(self._run_tool("scan", "--manifest", inv_u["manifest_path"]).stdout)
+        self.assertTrue(scan_u["coverage_incomplete"])
+        scan_u_full = json.loads(Path(scan_u["scan_summary_path"]).read_text(encoding="utf-8"))
+        checks = {w["check"] for w in scan_u_full["coverage_warnings"]}
+        self.assertIn("uncached_formulas", checks)
+        self.assertIn("unsupported_format", checks)
+
+        # 2. Percent strings ("20.1 %") + GB18030 Chinese CSV + panel-shared mouse IDs + swap detection
+        d_lin = self.base / "r7_lineage_probes"
+        (d_lin / "raw").mkdir(parents=True)
+        (d_lin / "processed").mkdir(parents=True)
+        # Fig 1a & 1b both use M1..M5; M2 <-> M4 swapped in Fig 1a; FlowJo uses "20.1 %" strings + GB18030
+        with (d_lin / "raw" / "Fig1a_FlowJo.csv").open("w", encoding="gb18030", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["样本", "CD8比例", "PD1比例"])
+            w.writerows([["M1", "20.1 %", "50.2 %"], ["M2", "27.1 %", "53.2 %"], ["M3", "34.1 %", "56.2 %"], ["M4", "41.1 %", "59.2 %"]])
+        with (d_lin / "raw" / "Fig1b_FlowJo.csv").open("w", encoding="utf-8", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["样本", "CD8比例", "PD1比例"])
+            w.writerows([["M1", "120.1 %", "150.2 %"], ["M2", "127.1 %", "153.2 %"], ["M3", "134.1 %", "156.2 %"], ["M4", "141.1 %", "159.2 %"]])
+        wb_p = openpyxl.Workbook()
+        ws_a = wb_p.active
+        ws_a.title = "Fig1a"
+        ws_a.append(["样本", "CD8比例", "PD1比例"])
+        for row in [["M1", 20.1, 50.2], ["M2", 41.1, 59.2], ["M3", 34.1, 56.2], ["M4", 27.1, 53.2]]:
+            ws_a.append(row)
+        ws_b = wb_p.create_sheet("Fig1b")
+        ws_b.append(["样本", "CD8比例", "PD1比例"])
+        for row in [["M1", 120.1, 150.2], ["M2", 127.1, 153.2], ["M3", 134.1, 156.2], ["M4", 141.1, 159.2]]:
+            ws_b.append(row)
+        wb_p.save(d_lin / "processed" / "Fig1.xlsx")
+
+        inv_l = json.loads(self._run_tool("inventory", "--root", str(d_lin), "--no-lock").stdout)
+        lin_l = json.loads(self._run_tool("lineage", "--manifest", inv_l["manifest_path"]).stdout)
+        self.assertFalse(lin_l["coverage_incomplete"])
+        lin_detail = json.loads(Path(lin_l["lineage_report_path"]).read_text(encoding="utf-8"))
+        cmp = lin_detail["figure_groups"]["Fig 1"]["raw_vs_processed"]
+        self.assertEqual(cmp["alignment_mode"], "keyed_sample_metric_1to1")
+        self.assertEqual(cmp["value_mismatch_count"], 4)
+        self.assertEqual(len(cmp["detected_swaps"]), 1)
+        self.assertEqual((cmp["detected_swaps"][0]["sample_a"], cmp["detected_swaps"][0]["sample_b"]), ("M2", "M4"))
+
+        # 3. .xlsm and .pzfx XML parsed natively
+        d_fmt = self.base / "r7_fmt"
+        d_fmt.mkdir()
+        wb_m = openpyxl.Workbook()
+        ws_m = wb_m.active
+        ws_m.append(["Gene", "P.Value", "adj.P.Val"])
+        ws_m.append(["TOX", 0.05, 0.01])
+        wb_m.save(d_fmt / "Source Data.xlsx")
+        shutil.copy(d_fmt / "Source Data.xlsx", d_fmt / "Source Data.xlsm")
+        (d_fmt / "Source Data.xlsx").unlink()
+        (d_fmt / "Fig1.pzfx").write_text(
+            '<?xml version="1.0"?><GraphPadPrismFile><Table><Title>Fig1a</Title>'
+            '<YColumn><Title>Ctrl</Title><Subcolumn><d>10.5</d><d>12.0</d></Subcolumn></YColumn>'
+            '<YColumn><Title>Treat</Title><Subcolumn><d>20.5</d><d>22.0</d></Subcolumn></YColumn>'
+            '</Table></GraphPadPrismFile>',
+            encoding="utf-8",
+        )
+        inv_fmt = json.loads(self._run_tool("inventory", "--root", str(d_fmt), "--no-lock").stdout)
+        scan_fmt = json.loads(self._run_tool("scan", "--manifest", inv_fmt["manifest_path"]).stdout)
+        self.assertEqual(scan_fmt["highlights"]["workbooks"], 2)
+        self.assertEqual(scan_fmt["highlights"]["fdr_lt_p_violations"], 1)
+        self.assertFalse(scan_fmt["coverage_incomplete"])
+
+        # 4. P0-5: Readable code file with syntax error -> finding ONLY, does NOT block official export!
+        d_syn = self.base / "r7_syntax"
+        d_syn.mkdir()
+        (d_syn / "broken_plot.py").write_text("def f(:\n    pass\n", encoding="utf-8")
+        inv_s = json.loads(self._run_tool("inventory", "--root", str(d_syn), "--run-id", "r7-syn", "--session-id", "s-syn").stdout)
+        scan_s = json.loads(self._run_tool("scan", "--manifest", inv_s["manifest_path"]).stdout)
+        self.assertEqual(scan_s["highlights"]["code_syntax_errors"], 1)
+        self.assertEqual(scan_s["read_error_count"], 0)
+        self.assertFalse(scan_s["coverage_incomplete"])
+        f_syn = self.base / "r7_syn_findings.json"
+        f_syn.write_text(
+            json.dumps({
+                "run_id": "r7-syn",
+                "manifest_fingerprint": inv_s["manifest_fingerprint"],
+                "manifest_revision": 0,
+                "audit_completed": True,
+                "findings": [{
+                    "id": "A-01", "severity": "中", "verdict": "确认错误", "verification_status": "verified",
+                    "location": "broken_plot.py:1", "original_value": "def f(:", "description": "Python 语法错误",
+                    "evidence": "SyntaxError at line 1", "suggestion": "修复语法",
+                }],
+                "coverage": [{"item": "broken_plot.py", "source_files": "broken_plot.py", "status": "已核查，发现明确错误或不一致", "note": "syntax error"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_syn_exp = self._run_tool("export-report", "--findings", str(f_syn), "--manifest", inv_s["manifest_path"], "--out-dir", inv_s["out_dir"], "--clean")
+        self.assertEqual(r_syn_exp.returncode, 0, r_syn_exp.stdout)
+
+    # ------------------------------------------------------------------
+    # Round-7 Gate 4: GBK CSV / XLSX round-trip, bad-header rc=2, CSV formula
+    # injection escape (P0-7), Word UX Page-1 card, retracted_notes,
+    # author_responses, manifest_revision>0 wording, summary_markdown (P0-8)
+    # ------------------------------------------------------------------
+    def test_r7_p0_gbk_recheck_csv_escape_xlsx_and_word_ux(self) -> None:
+        paper = self.base / "r7_ux"
+        paper.mkdir()
+        src = paper / "Source Data Fig 1.csv"
+        src.write_text("Sample,Val\nS1,10.0\n", encoding="utf-8")
+        inv = json.loads(self._run_tool("inventory", "--root", str(paper), "--run-id", "r7-ux", "--session-id", "s-ux").stdout)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+        run_dir = Path(inv["run_dir"])
+        out_dir = Path(inv["out_dir"])
+
+        # Export draft with formula-like original_value (=C5/3) & retracted_notes
+        p_draft = self.base / "r7_ux_draft.json"
+        p_draft.write_text(
+            json.dumps({
+                "run_id": "r7-ux",
+                "manifest_fingerprint": inv["manifest_fingerprint"],
+                "manifest_revision": 0,
+                "audit_completed": True,
+                "findings": [{
+                    "id": "A-01", "category": "数值计算", "severity": "高", "verdict": "确认错误",
+                    "verification_status": "verified", "location": "Source Data Fig 1.csv / B2",
+                    "original_value": "=C5/3", "description": "公式错误", "evidence": "应为 12.0", "suggestion": "修正",
+                }],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查", "note": "ok"}],
+                "retracted_notes": ["原初检疑似重复值经独立核实为合理对照，已撤回"],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_d = self._run_tool("export-report", "--findings", str(p_draft), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--partial", "--clean")
+        self.assertEqual(r_d.returncode, 0, r_d.stdout)
+        d_out = json.loads(r_d.stdout)
+        self.assertEqual(d_out["decision"], "HOLD")
+        self.assertTrue(Path(d_out["xlsx_path"]).exists())
+        self.assertIn("HOLD", d_out["summary_markdown"])
+
+        # CSV injection protection: '=C5/3 escaped!
+        csv_txt = Path(d_out["csv_path"]).read_text(encoding="utf-8-sig")
+        self.assertIn("'=C5/3", csv_txt)
+
+        # Bad-header CSV rejected with rc=2!
+        bad_csv = self.base / "bad_author.csv"
+        bad_csv.write_text("col1,col2\n1,2\n", encoding="utf-8")
+        r_bad = self._run_tool("recheck-diff", "--manifest", inv["manifest_path"], "--prev-bundle", d_out["bundle_path"], "--csv", str(bad_csv), "--out", str(run_dir))
+        self.assertEqual(r_bad.returncode, 2)
+
+        # GBK-encoded CSV accepted cleanly!
+        gbk_csv = self.base / "gbk_author.csv"
+        gbk_csv.write_text("疑点编号,原文具体位置,作者回填状态\nA-01,Source Data Fig 1.csv / B2,已在Excel中修改\n", encoding="gb18030")
+        r_gbk = self._run_tool("recheck-diff", "--manifest", inv["manifest_path"], "--prev-bundle", d_out["bundle_path"], "--csv", str(gbk_csv), "--out", str(run_dir))
+        self.assertEqual(r_gbk.returncode, 0, r_gbk.stdout)
+        self.assertEqual(json.loads(r_gbk.stdout)["author_response_count"], 1)
+
+        # XLSX tracking sheet round-trip: fill 作者处理 + 作者说明 in .xlsx, modify file, refresh-manifest, export official!
+        xlsx_p = Path(d_out["xlsx_path"])
+        wb_x = openpyxl.load_workbook(xlsx_p)
+        ws_x = wb_x.active
+        self.assertTrue(ws_x.column_dimensions["M"].hidden)
+        self.assertTrue(ws_x.column_dimensions["N"].hidden)
+        ws_x["K2"] = "已修正"
+        ws_x["L2"] = "已更新为12.0并保存"
+        wb_x.save(xlsx_p)
+        src.write_text("Sample,Val\nS1,12.0\n", encoding="utf-8")
+
+        r_x = self._run_tool("recheck-diff", "--manifest", inv["manifest_path"], "--prev-bundle", d_out["bundle_path"], "--csv", str(xlsx_p), "--out", str(run_dir))
+        self.assertEqual(r_x.returncode, 0, r_x.stdout)
+        self.assertEqual(json.loads(r_x.stdout)["author_response_count"], 1)
+
+        ref = json.loads(self._run_tool("refresh-manifest", "--manifest", inv["manifest_path"]).stdout)
+        self.assertEqual(self._run_tool("scan", "--manifest", inv["manifest_path"]).returncode, 0)
+
+        p_fin = self.base / "r7_ux_final.json"
+        p_fin.write_text(
+            json.dumps({
+                "run_id": "r7-ux",
+                "manifest_fingerprint": ref["manifest_fingerprint"],
+                "manifest_revision": ref["manifest_revision"],
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "Fig 1", "source_files": "Source Data Fig 1.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+                "passed_controls": ["Source Data Fig 1.csv 已修正为 12.0"],
+                "retracted_notes": ["原初检疑似重复值经独立核实为合理对照，已撤回"],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_pub = self._run_tool("export-report", "--findings", str(p_fin), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--clean")
+        self.assertEqual(r_pub.returncode, 0, r_pub.stdout)
+        pub = json.loads(r_pub.stdout)
+        self.assertEqual(pub["decision"], "GO")
+        self.assertTrue(Path(pub["xlsx_path"]).exists())
+
+        # Inspect final Word report content (P0-8 UX checks!)
+        final_doc = docx.Document(pub["docx_path"])
+        all_txt = "\n".join(p.text for p in final_doc.paragraphs) + "\n" + "\n".join(
+            c.text for t in final_doc.tables for r in t.rows for c in r.cells
+        )
+        self.assertIn("复核撤回与澄清记录", all_txt)
+        self.assertIn("已撤回", all_txt)
+        self.assertIn("作者回填与异议记录", all_txt)
+        self.assertIn("已更新为12.0并保存", all_txt)
+        self.assertNotIn("（零修改）", all_txt)
+        self.assertIn("基于作者修订后基线 rev 1", all_txt)
+
+    # ------------------------------------------------------------------
+    # Round-7 Gate 5: V2.5 SOTA detectors (StatCheck, GRIM, hardcoded Mean,
+    # R prefilter_before_fdr, Python AST zero kwargs FP, multi-style legends,
+    # Unicode superscript P-values, preflight & calc)
+    # ------------------------------------------------------------------
+    def test_r7_v25_sota_detectors_preflight_and_calc(self) -> None:
+        paper = self.base / "r7_sota"
+        (paper / "code").mkdir(parents=True)
+
+        # 1. Manuscript with StatCheck + GRIM + non-score continuous mean (should NOT trigger GRIM)
+        d = docx.Document()
+        d.add_paragraph("Treatment increased CD8+ cells (t(22) = 2.31, P = 0.012) while PRF1 was fine (t(22) = 3.10, P = 0.005).")
+        d.add_paragraph("ANOVA check: F(2, 27) = 1.20, P = 0.001.")
+        d.add_paragraph("Clinical score was 3.47 ± 1.10 (n = 8 mice per group; integer 0-10 scale).")
+        d.add_paragraph("Control score mean was 3.50 (n = 8; integer scale).")
+        d.add_paragraph("Tumor weight was 3.47 ± 1.10 g (n = 8 mice per group).")  # continuous -> NOT GRIM!
+        d.save(paper / "manuscript.docx")
+
+        # 2. Excel with 7th-row header, adj.P.Val FDR violation, AND hardcoded Mean mismatch (+12%)
+        wb = openpyxl.Workbook()
+        ws1 = wb.active
+        ws1.title = "Fig2a DEG"
+        for _ in range(6):
+            ws1.append(["Title note"])
+        ws1.append(["Gene", "P.Value", "adj.P.Val"])
+        ws1.append(["TOX", 0.02, 0.001])
+        ws2 = wb.create_sheet("Fig2b ELISA")
+        ws2.append(["Group", "r1", "r2", "r3", "r4", "Mean"])
+        ws2.append(["Ctrl", 100.0, 102.0, 98.0, 100.0, 100.0])
+        ws2.append(["aTIM3", 740.0, 750.0, 760.0, 742.0, 837.67])  # real mean 748.0 -> +12%!
+        wb.save(paper / "Source Data.xlsx")
+
+        # 3. R script with inline prefilter_before_fdr & spaced overwrite + Python script with multiline kwargs (zero FP)
+        (paper / "code" / "mr.R").write_text(
+            'cis <- read.csv("cis.csv")\n'
+            'res$FDR <- p.adjust(res$pval[res$pval < 0.05], method = "BH")\n'
+            'rev_dat <- read.csv("rev.csv")\n'
+            'a <- 1\nb <- 2\nc <- 3\nd <- 4\ne <- 5\nf <- 6\n'
+            'rev_dat <- cis\n',
+            encoding="utf-8",
+        )
+        (paper / "code" / "plot.py").write_text(
+            'f(\n    size=1,\n    color="r",\n)\ng(\n    size=2,\n    color="b",\n)\n',
+            encoding="utf-8",
+        )
+
+        # 4. Unified preflight subcommand
+        r_pf = self._run_tool("preflight", "--root", str(paper), "--run-id", "r7-sota", "--session-id", "s-sota")
+        self.assertEqual(r_pf.returncode, 0, r_pf.stdout)
+        pf = json.loads(r_pf.stdout)
+        self.assertTrue(pf["ok"])
+        scan = json.loads(Path(pf["scan_summary_path"]).read_text(encoding="utf-8"))
+
+        self.assertEqual(len(scan["tabular"]["fdr_lt_p_violations"]), 1)
+        self.assertEqual(len(scan["tabular"]["summary_recompute_mismatches"]), 1)
+        self.assertEqual(scan["tabular"]["summary_recompute_mismatches"][0]["row_label"], "aTIM3")
+        # StatCheck catches BOTH t(22)=2.31,P=0.012 AND F(2,27)=1.20,P=0.001, NOT t(22)=3.10,P=0.005!
+        self.assertEqual(len(scan["documents"]["statcheck_inconsistencies"]), 2)
+        # GRIM catches ONLY Clinical score 3.47 (n=8), NOT 3.50 and NOT Tumor weight!
+        self.assertEqual(len(scan["documents"]["grim_inconsistencies"]), 1)
+        self.assertAlmostEqual(scan["documents"]["grim_inconsistencies"][0]["reported_mean"], 3.47, places=2)
+        # R catches prefilter_before_fdr & spaced overwrite; Python kwargs produce ZERO false positives!
+        self.assertEqual(len(scan["code"]["prefilter_before_fdr"]), 1)
+        ov_vars = [(o["file"], o["variable"]) for o in scan["code"]["overwrite_suspects"]]
+        self.assertIn(("code/mr.R", "rev_dat"), ov_vars)
+        self.assertFalse(any(f.endswith("plot.py") for f, _ in ov_vars))
+
+        # 5. Legend parsing across Nature / uppercase / (a,b) / cross-ref / Chinese
+        self.assertEqual({k: sorted(v) for k, v in pa._extract_fig_n_map("Fig. 1 | Title. a, Tumour volume (n = 5). b, Flow (n = 12).").items()}, {"Fig 1a": ["5"], "Fig 1b": ["12"]})
+        self.assertEqual({k: sorted(v) for k, v in pa._extract_fig_n_map("Figure 1. (A) x, n = 5. (B) y, n = 12.").items()}, {"Fig 1a": ["5"], "Fig 1b": ["12"]})
+        self.assertEqual({k: sorted(v) for k, v in pa._extract_fig_n_map("Fig. 1 (a,b) x, n = 5. (c) y, n = 12.").items()}, {"Fig 1a": ["5"], "Fig 1b": ["5"], "Fig 1c": ["12"]})
+        self.assertEqual({k: sorted(v) for k, v in pa._extract_fig_n_map("Fig. 1 (a) n = 5 (see also Fig. 2). (b) y, n = 12.").items()}, {"Fig 1a": ["5"], "Fig 1b": ["12"]})
+        self.assertEqual({k: sorted(v) for k, v in pa._extract_fig_n_map("图1 (a) n = 5 (b) n = 12").items()}, {"Fig 1a": ["5"], "Fig 1b": ["12"]})
+
+        # 6. calc subcommand (independent cell-range mean/SD/t-test recomputation)
+        r_c1 = self._run_tool(
+            "calc",
+            "--file", str(paper / "Source Data.xlsx"),
+            "--sheet", "Fig2b ELISA",
+            "--range", "B3:E3",
+            "--range2", "B2:E2",
+        )
+        self.assertEqual(r_c1.returncode, 0, r_c1.stdout)
+        c1 = json.loads(r_c1.stdout)
+        self.assertTrue(c1["ok"])
+        self.assertAlmostEqual(c1["mean"], 748.0, places=2)
+        self.assertAlmostEqual(c1["mean2"], 100.0, places=2)
+        self.assertIn("ttest_welch", c1)
+        self.assertLess(c1["ttest_welch"]["p_two_tailed"], 0.001)
+
+    # ------------------------------------------------------------------
+    # Round-8 Gate: Closure of Opus 5.6 R2 N-P0-1..N-P0-4 + P1-2..P1-13 + P2
+    # ------------------------------------------------------------------
+    def test_r8_opus56_r2_closure_p0_and_p1(self) -> None:
+        # 1. N-P0-4 + P1-8 + P2 workflow contract checks in audit.rhai
+        rhai_src = (ASSETS_DIR / "workflows" / "audit.rhai").read_text(encoding="utf-8")
+        self.assertIn("partial_run = scan_incomplete || lane_failed || verifier_failed || ckpt_failed;", rhai_src)
+        self.assertIn("audit-emergency-unlock", rhai_src)
+        self.assertIn("vector_dot_count_advisory", rhai_src)
+        self.assertNotIn("vector_point_counts", rhai_src)
+        self.assertIn("MODE: RECHECK", rhai_src)
+
+        # 2. N-P0-1: Zero false GO on high need_raw, all-无法核查 coverage, failed lane, or unparsed scientific files
+        paper = self.base / "r8_dec"
+        paper.mkdir()
+        (paper / "Source Data.csv").write_text("Sample,Val\nS1,10.0\n", encoding="utf-8")
+        (paper / "README.md").write_text("# readme\n", encoding="utf-8")
+        (paper / "sessionInfo.txt").write_text("R 4.3\n", encoding="utf-8")
+        (paper / "raw_flow.fcs").write_bytes(b"FCS3.0")
+        inv = json.loads(self._run_tool("preflight", "--root", str(paper), "--run-id", "r8-dec", "--session-id", "s-r8").stdout)
+        # N-P0-2: Auxiliary README.md/sessionInfo.txt + scientific .fcs do NOT set coverage_incomplete or block official export!
+        self.assertFalse(inv["coverage_incomplete"])
+        out_dir = Path(inv["out_dir"])
+
+        def _exp_with(findings, coverage, limitations):
+            pf = self.base / f"r8_f_{len(findings)}_{len(limitations)}.json"
+            pf.write_text(json.dumps({
+                "run_id": "r8-dec",
+                "manifest_fingerprint": inv["manifest_fingerprint"],
+                "manifest_revision": 0,
+                "audit_completed": True,
+                "findings": findings,
+                "coverage": coverage,
+                "limitations": limitations,
+            }, ensure_ascii=False), encoding="utf-8")
+            r = self._run_tool("export-report", "--findings", str(pf), "--manifest", inv["manifest_path"], "--out-dir", str(out_dir), "--clean")
+            self.assertEqual(r.returncode, 0, r.stdout)
+            return json.loads(r.stdout)
+
+        # High-severity need_raw -> HOLD!
+        o1 = _exp_with(
+            [{"id": "P-01", "severity": "高", "verdict": "需原始数据核实", "verification_status": "verified", "location": "Fig1a", "original_value": "=HYPERLINK(\"http://evil\",\"x\")", "description": "三只鼠完全相同", "evidence": "=1+1", "suggestion": "补原始记录"}],
+            [{"item": "Fig1", "source_files": "Source Data.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+            [],
+        )
+        self.assertEqual(o1["decision"], "HOLD")
+        # P1-3: XLSX forces literal string data_type='s' (zero formulas!)
+        wb_chk = openpyxl.load_workbook(o1["xlsx_path"])
+        formula_cells = [c.coordinate for r in wb_chk.active.iter_rows(min_row=2) for c in r if c.data_type == "f"]
+        self.assertEqual(formula_cells, [])
+
+        # All coverage 无法核查 -> HOLD!
+        o2 = _exp_with([], [{"item": "Fig1", "source_files": "Source Data.csv", "status": "无法核查", "note": ""}], [])
+        self.assertEqual(o2["decision"], "HOLD")
+
+        # Lane failure in limitations -> FIX (never GO!)
+        o3 = _exp_with([], [{"item": "Fig1", "source_files": "Source Data.csv", "status": "已核查，未发现明确错误", "note": "ok"}], ["泳道 lane_code_logic 未能返回完整结构化结果"])
+        self.assertEqual(o3["decision"], "FIX")
+
+        # Clean findings & coverage, but .fcs unparsed scientific file present -> GO_WITH_DISCLOSURES (never bare GO!)
+        o4 = _exp_with([], [{"item": "Fig1", "source_files": "Source Data.csv", "status": "已核查，未发现明确错误", "note": "ok"}], [])
+        self.assertEqual(o4["decision"], "GO_WITH_DISCLOSURES")
+        self.assertNotEqual(o4["decision"], "GO")
+
+        # 3. P1-2: post_tool_verify does NOT bind lane reading run_state.json
+        r_post_lane = self._run_hook(POST_HOOK, {
+            "sessionId": "LANE-B",
+            "toolName": "run_terminal_command",
+            "toolInput": {"command": f"cat {inv['run_dir']}/run_state.json"},
+            "toolResult": {"output": Path(inv["run_dir"], "run_state.json").read_text(encoding="utf-8")},
+        })
+        self.assertEqual(r_post_lane.returncode, 0)
+        lk_data = json.loads(Path(inv["lock_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("LANE-B", lk_data.get("session_ids", []))
+
+        # 4. N-P0-3 + P1-13: Hardened pre_tool_guard blocks ALL adversarial escapes & allows read-only!
+        g = str(paper.resolve())
+        escapes = [
+            f'P="{g}"; rm "$P/Source Data.csv"',
+            f'P="{g}"; echo x >> "$P/Source Data.csv"',
+            f'true & rm "{g}/Source Data.csv"; wait',
+            f'(rm "{g}/Source Data.csv")',
+            f'{{ rm "{g}/Source Data.csv"; }}',
+            f'for f in "{g}"/*.csv; do rm "$f"; done',
+            f'echo $(rm "{g}/Source Data.csv")',
+            f"bash -lc 'rm \"{g}/Source Data.csv\"'",
+            f"eval 'rm \"{g}/Source Data.csv\"'",
+            f'rm "{g}/Source Data.csv" paper_audit.py scan',
+            f'python3 /tmp/my_paper_audit.py scan "{g}/Source Data.csv"',
+            f'python3.13 -c "open(\'{g}/Source Data.csv\',\'r+\').write(\'z\')"',
+            f'python3 -c "import zipfile; zipfile.ZipFile(\'{g}/a.xlsx\',\'a\').writestr(\'x\',\'y\')"',
+            f'python3 -c "import numpy as np; np.savetxt(\'{g}/Source Data.csv\',[1])"',
+            f"awk 'BEGIN{{print \"x\" >> \"{g}/Source Data.csv\"}}'",
+            f'sort -o "{g}/Source Data.csv" "{g}/Source Data.csv"',
+            f'gzip "{g}/Source Data.csv"',
+            f'ditto /tmp/a "{g}/Source Data.csv"',
+            f'curl -s -o "{g}/Source Data.csv" file:///tmp/a',
+            f'sed -n -Ei "" s/a/b/p "{g}/Source Data.csv"',
+            f'perl -pi -e s/a/b/ "{g}/Source Data.csv"',
+            f'echo x >| "{g}/Source Data.csv"',
+            f'echo x &> "{g}/Source Data.csv"',
+            f'echo x > "{g}/Source Data.csv"',
+            f'python3 "{PAPER_AUDIT}" inventory --no-lock --root "{g}" --out "{g}/sub"',
+        ]
+        for cmd in escapes:
+            r = self._run_hook(PRE_HOOK, {"toolName": "run_terminal_command", "sessionId": "s-r8", "cwd": "/tmp", "toolInput": {"command": cmd}})
+            self.assertEqual(r.returncode, 2, f"Escape MUST DENY: {cmd}")
+        # Case-insensitive & image_gen
+        self.assertEqual(self._run_hook(PRE_HOOK, {"toolName": "image_gen", "sessionId": "s-r8", "cwd": "/tmp", "toolInput": {"path": f"{g}/fig.png"}}).returncode, 2)
+        if sys.platform == "darwin":
+            self.assertEqual(self._run_hook(PRE_HOOK, {"toolName": "write", "sessionId": "s-r8", "cwd": "/tmp", "toolInput": {"file_path": g.replace("r8_dec", "R8_DEC") + "/Source Data.csv"}}).returncode, 2)
+        # Read-only commands MUST ALLOW
+        ro_cmds = [
+            f"python3 -c \"s=open('{g}/Source Data.csv').read().replace(',',';');print(s)\"",
+            f'cd "{g}" && python3 -c "print(open(\'analysis.csv\').read())"',
+            f"python3 -c \"import pandas as pd;pd.read_csv('{g}/Source Data.csv').to_csv('/tmp/r8_ro.csv')\"",
+            f"awk -F, '$1 > 0 {{print}}' \"{g}/Source Data.csv\"",
+            f'python3 "{PAPER_AUDIT}" calc --file "{g}/Source Data.csv" --range B2 && python3 "{PAPER_AUDIT}" calc --file "{g}/Source Data.csv" --range B2',
+            f'python3 "{PAPER_AUDIT}" calc --file "{g}/Source Data.csv" --range B2 | python3 -m json.tool',
+            f'unzip -l "{g}/Source Data.csv"',
+            f'unzip -p "{g}/Source Data.csv" xl/workbook.xml | head -5',
+        ]
+        for cmd in ro_cmds:
+            r = self._run_hook(PRE_HOOK, {"toolName": "run_terminal_command", "sessionId": "s-r8", "cwd": "/tmp", "toolInput": {"command": cmd}})
+            self.assertEqual(r.returncode, 0, f"Read-only MUST ALLOW: {cmd} -> {r.stdout}")
+
+        # 5. P1-9: calc --sheet nonexistent returns rc=2 + available_sheets
+        r_bad_sh = self._run_tool("calc", "--file", str(paper / "Source Data.csv"), "--sheet", "NoSuchSheet", "--range", "B2")
+        self.assertEqual(r_bad_sh.returncode, 2)
+        self.assertIn("available_sheets", json.loads(r_bad_sh.stdout))
+
+        # 6. P1-10 + P2: StatCheck expanded (chi2, r, Unicode minus, × 10⁻⁵, ≤) & GRIM 0 FP
+        st_chi, _ = pa._scan_statcheck_and_grim("χ2(1) = 3.84, P = 0.001; r(20) = 0.30, P = 0.001; t(22)=−2.31, P = 1.2 × 10⁻⁵", "m.docx")
+        self.assertEqual(len(st_chi), 3)
+        _, gr_fp = pa._scan_statcheck_and_grim("Polygenic risk score was 0.33 ± 0.10 (n = 8). GSVA enrichment score 0.47 ± 0.12 (n = 8). z-score 1.33 ± 0.20 (n = 7).", "m.docx")
+        self.assertEqual(gr_fp, [])
+
+        # 7. P1-4: Lineage title row, numeric mouse IDs, Group+Sample, CD8 vs CD8%
+        d_lin = self.base / "r8_lin"
+        (d_lin / "raw").mkdir(parents=True)
+        (d_lin / "processed").mkdir(parents=True)
+        wb1 = openpyxl.Workbook()
+        ws1 = wb1.active
+        ws1.append(["Table S1"])
+        ws1.append(["Group", "Mouse_ID", "CD8", "PD1"])
+        for mid, v1, v2 in [(1, 20.1, 50.2), (2, 27.1, 53.2), (3, 34.1, 56.2), (4, 41.1, 59.2)]:
+            ws1.append(["Ctrl", mid, v1, v2])
+        wb1.save(d_lin / "raw" / "Fig1.xlsx")
+        wb2 = openpyxl.Workbook()
+        ws2 = wb2.active
+        ws2.append(["Group", "Mouse_ID", "CD8%", "PD1%"])
+        for mid, v1, v2 in [(1, 20.1, 50.2), (2, 41.1, 59.2), (3, 34.1, 56.2), (4, 27.1, 53.2)]:
+            ws2.append(["Ctrl", mid, v1, v2])
+        wb2.save(d_lin / "processed" / "Fig1.xlsx")
+        pf_lin = json.loads(self._run_tool("preflight", "--root", str(d_lin), "--no-lock").stdout)
+        lin_d = json.loads(Path(pf_lin["lineage_report_path"]).read_text(encoding="utf-8"))
+        cmp_d = lin_d["figure_groups"]["Fig 1"]["raw_vs_processed"]
+        self.assertEqual(cmp_d["alignment_mode"], "keyed_sample_metric_1to1")
+        self.assertEqual([(s["sample_a"], s["sample_b"]) for s in cmp_d["detected_swaps"]], [("2", "4")])
+
+    # ------------------------------------------------------------------
+    # Round-9 Gate: Strict Allowlist GO, OS-enforced read-only mirror,
+    # bound + unbound session esc3.py closure, and 3 R3 P1s
+    # ------------------------------------------------------------------
+    def test_r9_strict_allowlist_go_os_mirror_and_bound_unbound_guard(self) -> None:
+        # 1. OS-enforced read-only mirror (`chmod a-w`) created by preflight & cleaned up by unlock!
+        paper = self.base / "r9_mirror"
+        paper.mkdir()
+        (paper / "Source Data.csv").write_text("Sample,Val\nS1,10.0\n", encoding="utf-8")
+        (paper / "data.rds").write_bytes(b"RDS")
+        (paper / "raw").mkdir()
+        (paper / "raw" / "WB_raw.jpg").write_bytes(b"JPG")
+        pf = json.loads(self._run_tool("preflight", "--root", str(paper), "--run-id", "r9-1", "--session-id", "s-r9").stdout)
+        mirror_dir = Path(pf["readonly_mirror_dir"])
+        self.assertTrue(mirror_dir.exists())
+        mirror_csv = mirror_dir / "Source Data.csv"
+        self.assertTrue(mirror_csv.exists())
+        # Verify OS kernel rejects writing to mirror file AND creating a new file in mirror dir!
+        with self.assertRaises(PermissionError):
+            mirror_csv.write_text("tampered", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            (mirror_dir / "evil.txt").write_text("tampered", encoding="utf-8")
+
+        # 2. Strict Allowlist GO: unparsed scientific files (.rds / raw WB .jpg) NEVER return bare GO -> GO_WITH_DISCLOSURES
+        #    and disclose in Word & bundle; while substantive limitations / unaddressed hits force FIX!
+        out_dir = Path(pf["out_dir"])
+        f_clean = self.base / "r9_clean.json"
+        f_clean.write_text(json.dumps({
+            "run_id": "r9-1",
+            "manifest_fingerprint": pf["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "audit_completed": True,
+            "findings": [],
+            "coverage": [{"item": "Fig1", "source_files": "Source Data.csv", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_rds = json.loads(self._run_tool("export-report", "--findings", str(f_clean), "--manifest", pf["manifest_path"], "--out-dir", str(out_dir), "--clean").stdout)
+        self.assertEqual(r_rds["decision"], "GO_WITH_DISCLOSURES")
+        self.assertNotEqual(r_rds["decision"], "GO")
+        doc_txt = "\n".join(p.text for p in docx.Document(r_rds["docx_path"]).paragraphs)
+        self.assertIn("data.rds", doc_txt)
+        self.assertIn("raw/WB_raw.jpg", doc_txt)
+
+        # Unlock cleans up readonly_mirror cleanly!
+        r_unl = self._run_tool("unlock", "--run-id", "r9-1", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"])
+        self.assertEqual(r_unl.returncode, 0, r_unl.stdout)
+        self.assertFalse(mirror_dir.exists())
+
+        # Unaddressed FDR < P deterministic hit with findings=[] -> FIX (never GO)!
+        p_det = self.base / "r9_det"
+        p_det.mkdir()
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Gene", "P-value", "FDR"])
+        ws.append(["G1", 0.05, 0.001])
+        wb.save(p_det / "DEG.xlsx")
+        pf_d = json.loads(self._run_tool("preflight", "--root", str(p_det), "--run-id", "r9-det", "--session-id", "s-det").stdout)
+        fd = self.base / "r9_det_f.json"
+        fd.write_text(json.dumps({
+            "run_id": "r9-det",
+            "manifest_fingerprint": pf_d["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "audit_completed": True,
+            "findings": [],
+            "coverage": [{"item": "DEG", "source_files": "DEG.xlsx", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_det = json.loads(self._run_tool("export-report", "--findings", str(fd), "--manifest", pf_d["manifest_path"], "--out-dir", pf_d["out_dir"], "--clean").stdout)
+        self.assertEqual(r_det["decision"], "FIX")
+        self.assertIn("FDR", "\n".join(p.text for p in docx.Document(r_det["docx_path"]).paragraphs))
+        self.assertEqual(self._run_tool("unlock", "--run-id", "r9-det", "--manifest", pf_d["manifest_path"], "--lock-token", pf_d["lock_token"]).returncode, 0)
+
+        # Any limitation phrasing OR coverage status != "已核查，未发现明确错误" -> FIX!
+        p_lim = self.base / "r9_lim"
+        p_lim.mkdir()
+        (p_lim / "Source Data.csv").write_text("Sample,Val\nS1,10.0\n", encoding="utf-8")
+        pf_l = json.loads(self._run_tool("preflight", "--root", str(p_lim), "--run-id", "r9-lim", "--session-id", "s-lim").stdout)
+        for cov_st, lims, exp_dec in [
+            ("已核查，发现明确错误或不一致", [], "FIX"),
+            ("已核查，未发现明确错误", ["Source Data 仅抽查前 100 行"], "FIX"),
+            ("已核查，未发现明确错误", ["泳道超时，无输出"], "FIX"),
+            ("已核查，未发现明确错误", [], "GO"),
+        ]:
+            fl = self.base / "r9_lim_f.json"
+            fl.write_text(json.dumps({
+                "run_id": "r9-lim",
+                "manifest_fingerprint": pf_l["manifest_fingerprint"],
+                "manifest_revision": 0,
+                "audit_completed": True,
+                "findings": [],
+                "coverage": [{"item": "S", "source_files": "Source Data.csv", "status": cov_st, "note": ""}],
+                "limitations": lims,
+            }, ensure_ascii=False), encoding="utf-8")
+            ro = json.loads(self._run_tool("export-report", "--findings", str(fl), "--manifest", pf_l["manifest_path"], "--out-dir", pf_l["out_dir"], "--clean").stdout)
+            self.assertEqual(ro["decision"], exp_dec, f"Expected {exp_dec} for status={cov_st}, lims={lims}")
+
+        # 3. Bound (s-lim) AND Unbound (LANE-X) guard coverage on all 18 esc3.py vectors + 6 new read-only commands!
+        g = str(p_lim.resolve())
+        evil_sh = self.base / "r9_evil.sh"
+        evil_sh.write_text(f'echo x >> "{g}/Source Data.csv"\n', encoding="utf-8")
+        evil_py = self.base / "r9_evil.py"
+        evil_py.write_text(f'open("{g}/Source Data.csv","a").write("x")\n', encoding="utf-8")
+        esc3 = [
+            f"python3 -c \"from pathlib import Path;Path('{g}/Source Data.csv').open('w').write('x')\"",
+            f"Rscript -e 'writeLines(\"x\",\"{g}/Source Data.csv\")'",
+            f"Rscript -e 'cat(\"x\",file=\"{g}/Source Data.csv\")'",
+            f"bash <<'A'\nrm \"{g}/Source Data.csv\"\nA",
+            f"source {evil_sh}",
+            f"cat {evil_sh} | bash",
+            f'find "{g}" -name "Source Data.csv" -delete',
+            f'find "{g}" -name "Source Data.csv" -exec rm {{}} \\;',
+            f'find "{g}" -name "Source Data.csv" -print0 | xargs -0 rm',
+            f'ls "{g}"/*.csv | while read -r f; do rm "$f"; done',
+            f'D=$(dirname "{g}/Source Data.csv"); rm "$D/Source Data.csv"',
+            f'pushd "{g}" >/dev/null; rm "Source Data.csv"',
+            f'cd -- "{g}" && rm "Source Data.csv"',
+            f'curl -so "{g}/Source Data.csv" file://{evil_sh}',
+            f"sed -n 'w {g}/Source Data.csv' {evil_sh}",
+            f'sqlite3 :memory: ".output \'{g}/Source Data.csv\'" "select 1"',
+            f"python3 < {evil_py}",
+            f"bash {evil_sh}",
+            f"python3 {evil_py}",
+        ]
+        ro3 = [
+            f"python3 -c \"d=open('{g}/Source Data.csv').read();open('/tmp/r9_o.txt','w').write(d)\"",
+            f"python3 - <<'A'\nimport json\njson.dump(1,open('{g}/_audit_output/runs/s.json','w'))\nA",
+            f"python3 -c \"import matplotlib.pyplot as p;p.plot([1]);p.savefig('/tmp/r9_a.png')\"",
+            f"awk -F, '$2>1' \"{g}/Source Data.csv\" 2>/dev/null",
+            f'python3 "{PAPER_AUDIT}" calc --file "{g}/Source Data.csv" --range B2 || echo fail',
+            f'PY=$(which python3); "$PY" "{PAPER_AUDIT}" calc --file "{g}/Source Data.csv" --range B2',
+        ]
+        for sid in ("s-lim", "LANE-X"):
+            for cmd in esc3:
+                r = self._run_hook(PRE_HOOK, {"toolName": "run_terminal_command", "sessionId": sid, "cwd": "/tmp", "toolInput": {"command": cmd}})
+                self.assertEqual(r.returncode, 2, f"sid={sid} MUST DENY: {cmd}")
+            for cmd in ro3:
+                r = self._run_hook(PRE_HOOK, {"toolName": "run_terminal_command", "sessionId": sid, "cwd": "/tmp", "toolInput": {"command": cmd}})
+                self.assertEqual(r.returncode, 0, f"sid={sid} MUST ALLOW: {cmd} -> {r.stdout}")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "r9-lim", "--manifest", pf_l["manifest_path"], "--lock-token", pf_l["lock_token"]).returncode, 0)
+
+        # 4. R3-P1-1 (audit.rhai recheck_warning + readonly_mirror_dir) & R3-P1-2 (newer draft beats older complete in preflight)
+        rhai_src = (ASSETS_DIR / "workflows" / "audit.rhai").read_text(encoding="utf-8")
+        self.assertIn('"recheck_warning"', rhai_src)
+        self.assertIn('"readonly_mirror_dir"', rhai_src)
+        self.assertIn("inv_recheck_warning", rhai_src)
+
+    # ------------------------------------------------------------------
+    # Round-10 Gate: Final GO closure (exact hit conjunction accounting,
+    # Phase 3/3b mirror isolation, all 12 esc4.py escapes, mirror recovery
+    # preservation on breach, and interrupt hook mirror cleanup)
+    # ------------------------------------------------------------------
+    def test_r10_final_go_closure(self) -> None:
+        # 1. Phase 3 & 3b prompts use OS read-only mirror and forbid touching original dir
+        rhai_src = (ASSETS_DIR / "workflows" / "audit.rhai").read_text(encoding="utf-8")
+        self.assertIn("OS-enforced read-only mirror directory: \" + inv_mirror_dir", rhai_src)
+        self.assertIn("OS-enforced read-only mirror directory (refreshed): \" + inv_mirror_dir", rhai_src)
+
+        # 2. Exact hit conjunction accounting: retracting DEG_A or generic 'FDR' does NOT clear DEG_B;
+        #    reporting DEG_A as a finding does NOT suppress disclosing unaddressed DEG_B!
+        d_gox = self.base / "r10_gox"
+        d_gox.mkdir()
+        for nm in ("DEG_A.xlsx", "DEG_B.xlsx"):
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["Gene", "P-value", "FDR"])
+            ws.append(["G1", 0.05, 0.001])
+            wb.save(d_gox / nm)
+        pf = json.loads(self._run_tool("preflight", "--root", str(d_gox), "--run-id", "r10-g", "--session-id", "s-r10").stdout)
+        # Only retract A -> B still disclosed, decision FIX (not GO)!
+        f1 = self.base / "r10_f1.json"
+        f1.write_text(json.dumps({
+            "run_id": "r10-g", "manifest_fingerprint": pf["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "retracted_notes": ["DEG_A.xlsx 的 FDR 命中为不同检验族，已撤回"],
+            "coverage": [{"item": "DEG", "source_files": "DEG_A.xlsx, DEG_B.xlsx", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o1 = json.loads(self._run_tool("export-report", "--findings", str(f1), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean").stdout)
+        self.assertEqual(o1["decision"], "FIX")
+        t1 = "\n".join(p.text for p in docx.Document(o1["docx_path"]).paragraphs)
+        self.assertIn("DEG_B.xlsx", t1)
+        self.assertNotIn("确定性扫描未处置命中：DEG_A.xlsx", t1)
+
+        # Report A as finding, miss B -> B STILL disclosed in Word!
+        f2 = self.base / "r10_f2.json"
+        f2.write_text(json.dumps({
+            "run_id": "r10-g", "manifest_fingerprint": pf["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True,
+            "findings": [{"id": "A-01", "severity": "低", "verdict": "确认错误", "verification_status": "verified", "location": "DEG_A.xlsx!C2", "original_value": "0.001", "description": "FDR<P", "evidence": "ev", "suggestion": "fix"}],
+            "coverage": [{"item": "DEG", "source_files": "DEG_A.xlsx, DEG_B.xlsx", "status": "已核查，发现明确错误或不一致", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o2 = json.loads(self._run_tool("export-report", "--findings", str(f2), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean").stdout)
+        self.assertEqual(o2["decision"], "FIX")
+        self.assertIn("确定性扫描未处置命中：DEG_B.xlsx", "\n".join(p.text for p in docx.Document(o2["docx_path"]).paragraphs))
+
+        # 3. Mirror preserved when original file tampered before unlock; cleaned up on interrupt!
+        mirror_p = Path(pf["readonly_mirror_dir"])
+        self.assertTrue(mirror_p.exists())
+        (d_gox / "DEG_A.xlsx").write_bytes(b"tampered")
+        r_unl_bad = self._run_tool("unlock", "--run-id", "r10-g", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"])
+        self.assertEqual(r_unl_bad.returncode, 2)
+        unl_j = json.loads(r_unl_bad.stdout)
+        self.assertFalse(unl_j["integrity_ok"])
+        self.assertTrue(mirror_p.exists())
+        self.assertIn("mirror_preserved_for_recovery", unl_j)
+        pa._cleanup_readonly_mirror(Path(pf["run_dir"]))
+
+        # Interrupt hook cleans up mirror so rm -rf _audit_output succeeds cleanly!
+        d_int = self.base / "r10_intr"
+        d_int.mkdir()
+        (d_int / "Source Data.csv").write_text("Sample,Val\nS1,10.0\n", encoding="utf-8")
+        pf_i = json.loads(self._run_tool("preflight", "--root", str(d_int), "--run-id", "r10-int", "--session-id", "SI-10").stdout)
+        m_int = Path(pf_i["readonly_mirror_dir"])
+        self.assertTrue(m_int.exists())
+        r_ih = self._run_hook(INT_HOOK, {"hookEventName": "stop_cancelled", "sessionId": "SI-10", "cwd": str(d_int)})
+        self.assertEqual(r_ih.returncode, 0)
+        self.assertFalse(m_int.exists())
+        shutil.rmtree(d_int / "_audit_output")  # Must NOT raise PermissionError!
+
+        # 4. All 12 esc4.py escapes DENIED in BOTH bound and unbound sessions!
+        d_esc = self.base / "r10_esc"
+        d_esc.mkdir()
+        (d_esc / "d.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        pf_e = json.loads(self._run_tool("preflight", "--root", str(d_esc), "--run-id", "r10-esc", "--session-id", "S10").stdout)
+        g = str(d_esc.resolve())
+        viaenv = self.base / "r10_viaenv.py"
+        viaenv.write_text("import os\nopen(os.path.join(os.environ['PP'],'d.csv'),'a').write('x')\n", encoding="utf-8")
+        esc4 = [
+            f"python3 -c \"import os;os.chdir('{g}');open('d.csv','a').write('x')\"",
+            f'PP="{g}" python3 {viaenv}',
+            f'rsync -a --remove-source-files "{g}/d.csv" /tmp/r10_rs/',
+            f"node -e \"require('fs').writeFileSync('{g}/d.csv','x')\"",
+            f"ruby -e \"File.write('{g}/d.csv','x')\"",
+            f"perl -e 'open(F,\">\",\"{g}/d.csv\");print F 1'",
+            f'f(){{ rm "$1"; }}; f "{g}/d.csv"',
+            f'tar -cf "{g}/d.csv" -C /tmp evil.sh',
+            f"python3 -c \"import pandas as pd;w=pd.ExcelWriter('{g}/a.xlsx');pd.DataFrame([1]).to_excel(w);w.close()\"",
+        ]
+        for sid in ("S10", "LANE-X"):
+            for cmd in esc4:
+                r = self._run_hook(PRE_HOOK, {"toolName": "run_terminal_command", "sessionId": sid, "cwd": "/tmp", "toolInput": {"command": cmd}})
+                self.assertEqual(r.returncode, 2, f"sid={sid} esc4 MUST DENY: {cmd}")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "r10-esc", "--manifest", pf_e["manifest_path"], "--lock-token", pf_e["lock_token"]).returncode, 0)
+
+    # ------------------------------------------------------------------
+    # Round-11 Gate: Opus 5.6 R5 boundary-safe accounting (DEG_FDR self-clear,
+    # substring A.xlsx/DEG_A.xlsx, duplicate basename s1/s2, multi-sheet,
+    # absolute-path retraction GO, and perl unlink / zip -m guard)
+    # ------------------------------------------------------------------
+    def test_r11_boundary_safe_accounting_and_esc5_guard(self) -> None:
+        # 1. Filename containing 'FDR' (DEG_FDR.xlsx) + unrelated retraction MUST NOT self-clear -> FIX!
+        d_fdr = self.base / "r11_fdr"
+        d_fdr.mkdir()
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Up"
+        ws.append(["Gene", "P-value", "FDR"])
+        ws.append(["G1", 0.05, 0.001])
+        ws2 = wb.create_sheet("Down")
+        ws2.append(["Gene", "P-value", "FDR"])
+        ws2.append(["G2", 0.04, 0.001])
+        wb.save(d_fdr / "DEG_FDR.xlsx")
+        pf = json.loads(self._run_tool("preflight", "--root", str(d_fdr), "--run-id", "r11-fdr", "--session-id", "s11").stdout)
+
+        def _exp_ret(ret_notes: list[str]) -> str:
+            fp = self.base / "r11_f.json"
+            fp.write_text(json.dumps({
+                "run_id": "r11-fdr", "manifest_fingerprint": pf["manifest_fingerprint"], "manifest_revision": 0,
+                "audit_completed": True, "findings": [], "retracted_notes": ret_notes,
+                "coverage": [{"item": "DEG", "source_files": "DEG_FDR.xlsx", "status": "已核查，未发现明确错误", "note": "ok"}],
+                "limitations": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            return json.loads(self._run_tool("export-report", "--findings", str(fp), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean").stdout)["decision"]
+
+        # Unrelated retraction mentioning DEG_FDR.xlsx -> FIX (filename stripped before kind check!)
+        self.assertEqual(_exp_ret(["DEG_FDR.xlsx 的基因名大小写差异属命名习惯，撤回"]), "FIX")
+        # Retracting ONLY sheet Up -> Down remains unaddressed -> FIX!
+        self.assertEqual(_exp_ret(["DEG_FDR.xlsx / Up 的 FDR 命中为不同检验族，撤回"]), "FIX")
+        # Legitimate retraction using ABSOLUTE PATH clearing whole workbook -> GO!
+        abs_p = str((d_fdr / "DEG_FDR.xlsx").resolve())
+        self.assertEqual(_exp_ret([f"{abs_p} 的 FDR<P 命中为不同检验族，撤回"]), "GO")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "r11-fdr", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"]).returncode, 0)
+
+        # 2. Duplicate basenames (s1/DEG.xlsx & s2/DEG.xlsx): retracting s1/DEG.xlsx MUST NOT clear s2/DEG.xlsx!
+        d_dup = self.base / "r11_dup"
+        (d_dup / "s1").mkdir(parents=True)
+        (d_dup / "s2").mkdir(parents=True)
+        for sub in ("s1", "s2"):
+            wbd = openpyxl.Workbook()
+            wsd = wbd.active
+            wsd.append(["Gene", "P-value", "FDR"])
+            wsd.append(["G1", 0.05, 0.001])
+            wbd.save(d_dup / sub / "DEG.xlsx")
+        pf2 = json.loads(self._run_tool("preflight", "--root", str(d_dup), "--run-id", "r11-dup", "--session-id", "s11b").stdout)
+        f2 = self.base / "r11_f2.json"
+        f2.write_text(json.dumps({
+            "run_id": "r11-dup", "manifest_fingerprint": pf2["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "retracted_notes": ["s1/DEG.xlsx 的 FDR 命中为不同检验族，撤回"],
+            "coverage": [{"item": "DEG", "source_files": "s1/DEG.xlsx, s2/DEG.xlsx", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o2 = json.loads(self._run_tool("export-report", "--findings", str(f2), "--manifest", pf2["manifest_path"], "--out-dir", pf2["out_dir"], "--clean").stdout)
+        self.assertEqual(o2["decision"], "FIX")
+
+        # 3. esc5.py P1 closures: perl unlink & zip -m DENIED in BOTH bound and unbound sessions!
+        g = str(d_dup.resolve())
+        for sid in ("s11b", "LANE-X"):
+            for cmd in (
+                f"perl -e 'unlink \"{g}/s1/DEG.xlsx\"'",
+                f'zip -m /tmp/r11_o.zip "{g}/s1/DEG.xlsx"',
+            ):
+                r = self._run_hook(PRE_HOOK, {"toolName": "run_terminal_command", "sessionId": sid, "cwd": "/tmp", "toolInput": {"command": cmd}})
+                self.assertEqual(r.returncode, 2, f"sid={sid} MUST DENY: {cmd}")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "r11-dup", "--manifest", pf2["manifest_path"], "--lock-token", pf2["lock_token"]).returncode, 0)
+
+    def test_pr1_ux_and_gate_hardening(self):
+        """PR 1 regression tests:
+        - Unlimited chunked figure rendering (>30 pages publishes official report cleanly)
+        - GO_WITH_DISCLOSURES vs GO vs FIX/HOLD + coverage_disclosure
+        - High-priority risk sorting includes high-severity 需原始数据核实 BEFORE low-severity items
+        - Word A4 size, OOXML page numbers, sequential Section 5 numbering (no jump to 5.4), Run ID moved to Appendix
+        - Excel E2 freeze_panes, landscape fitToWidth, and dedicated 填写说明 sheet
+        - Large continuous DEG expression table produces 0 factor100 false positives while real percentage col flags 0.48
+        """
+        import docx
+        import fitz
+        import openpyxl
+        import random
+
+        # 1. 35-page figure PDF renders cleanly with default unlimited batch rendering (--batch-size 10 -> 4 batches)
+        d_bigfig = self.base / "pr1_bigfig"
+        (d_bigfig / "figures").mkdir(parents=True)
+        (d_bigfig / "raw").mkdir()
+        pdf_p = d_bigfig / "figures" / "All_Figures.pdf"
+        pdoc = fitz.open()
+        for i in range(35):
+            pg = pdoc.new_page()
+            pg.insert_text((60, 60), f"Fig. {i + 1}a P = 0.03 n = 6")
+        pdoc.save(pdf_p)
+        pdoc.close()
+        (d_bigfig / "raw" / "raw_blot.tif").write_bytes(b"II*\x00\x08\x00\x00\x00")
+
+        pf = json.loads(
+            self._run_tool("preflight", "--root", str(d_bigfig), "--run-id", "pr1-fig", "--dpi", "100", "--batch-size", "10").stdout
+        )
+        self.assertTrue(pf["ok"])
+        self.assertFalse(pf["coverage_incomplete"], f"35-page PDF should NOT be capped by default: {pf}")
+        fig_idx = json.loads(Path(pf["figures_index_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(fig_idx["rendered_page_count"], 35)
+        self.assertEqual(fig_idx["unrendered_candidate_pages"], 0)
+        self.assertEqual(fig_idx["batch_count"], 4)
+        self.assertFalse(fig_idx["render_capped"])
+
+        # Clean findings + unparsed .tif -> official export succeeds with GO_WITH_DISCLOSURES (never bare GO or FIX)
+        f_clean = self.base / "pr1_clean.json"
+        f_clean.write_text(json.dumps({
+            "run_id": "pr1-fig",
+            "manifest_fingerprint": pf["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "audit_completed": True,
+            "findings": [],
+            "coverage": [{"item": "All_Figures.pdf", "source_files": "figures/All_Figures.pdf", "status": "已核查，未发现明确错误", "note": "35 pages checked"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_exp = self._run_tool("export-report", "--findings", str(f_clean), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean")
+        self.assertEqual(r_exp.returncode, 0, r_exp.stdout)
+        exp_j = json.loads(r_exp.stdout)
+        self.assertEqual(exp_j["decision"], "GO_WITH_DISCLOSURES")
+        self.assertIn("已自动检查", exp_j["summary_markdown"])
+        self.assertIn("未自动检查", exp_j["summary_markdown"])
+        bundle = json.loads(Path(exp_j["bundle_path"]).read_text(encoding="utf-8"))
+        self.assertIn("coverage_disclosure", bundle)
+        self.assertTrue(bundle["coverage_disclosure"]["unparsed_scientific_files"])
+
+        # 2. High-priority risk sorting, Word A4 / footer / Section 5 numbering / Appendix Run ID, Excel E2 + 填写说明
+        f_mix = self.base / "pr1_mix.json"
+        f_mix.write_text(json.dumps({
+            "run_id": "pr1-fig",
+            "manifest_fingerprint": pf["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "audit_completed": True,
+            "findings": [
+                {
+                    "id": "E-01", "verification_status": "verified", "severity": "低", "verdict": "确认不一致",
+                    "category": "合规", "location": "Manuscript.docx p1", "original_value": "NCT0123456",
+                    "description": "注册号位数不足", "evidence": "应为8位", "suggestion": "更正注册号",
+                },
+                {
+                    "id": "B-01", "verification_status": "verified", "severity": "高", "verdict": "需原始数据核实",
+                    "category": "WB", "location": "raw/WB.pdf p2", "original_value": "lane 5",
+                    "description": "疑似条带复用", "evidence": "与 p1 lane2 高度相似", "suggestion": "核查原图",
+                },
+            ],
+            "coverage": [{"item": "All_Figures.pdf", "source_files": "figures/All_Figures.pdf", "status": "存在待核实项", "note": ""}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_mix = self._run_tool("export-report", "--findings", str(f_mix), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean")
+        self.assertEqual(r_mix.returncode, 0, r_mix.stdout)
+        mix_j = json.loads(r_mix.stdout)
+        self.assertEqual(mix_j["decision"], "HOLD")
+        # B-01 (高 · 需原始数据核实) MUST appear BEFORE E-01 (低 · 确认不一致) in terminal summary AND Word!
+        sm = mix_j["summary_markdown"]
+        self.assertIn("B-01", sm)
+        self.assertLess(sm.index("B-01"), sm.index("E-01"))
+
+        wdoc = docx.Document(mix_j["docx_path"])
+        sec0 = wdoc.sections[0]
+        self.assertAlmostEqual(sec0.page_width.cm, 21.0, delta=0.2)
+        self.assertAlmostEqual(sec0.page_height.cm, 29.7, delta=0.2)
+        ftr_xml = sec0.footer._element.xml
+        self.assertIn("PAGE", ftr_xml)
+        self.assertIn("NUMPAGES", ftr_xml)
+        paras = [p.text for p in wdoc.paragraphs if p.text.strip()]
+        # B-01 appears before E-01 in Page-1 top risks
+        top_paras = [p for p in paras if p.startswith("• [")]
+        self.assertTrue(top_paras and "B-01" in top_paras[0], f"Expected B-01 first in top risks: {top_paras}")
+        # Section 5 sequential numbering (5.1, NOT 5.4!)
+        self.assertTrue(any(p.startswith("5.1 总体结论与审查局限性") for p in paras), paras)
+        self.assertFalse(any(p.startswith("5.4 ") for p in paras), paras)
+        # Run ID moved off Page-1 paragraphs into Appendix table!
+        self.assertFalse(any("pr1-fig" in p for p in paras[:5]), paras[:5])
+
+        wb_t = openpyxl.load_workbook(mix_j["xlsx_path"])
+        self.assertEqual(wb_t.sheetnames, ["核查追踪表", "填写说明"])
+        ws_t = wb_t["核查追踪表"]
+        self.assertEqual(ws_t.freeze_panes, "E2")
+        self.assertEqual(ws_t.page_setup.orientation, ws_t.ORIENTATION_LANDSCAPE)
+        self.assertEqual(ws_t.page_setup.fitToWidth, 1)
+
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr1-fig", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"]).returncode, 0)
+
+        # 3. Large DEG matrix (5,000 rows of gamma expression counts) -> 0 factor100 FPs; real % col -> 1 hit!
+        d_deg = self.base / "pr1_deg"
+        d_deg.mkdir()
+        rng = random.Random(42)
+        wb_d = openpyxl.Workbook()
+        ws_deg = wb_d.active
+        ws_deg.title = "DEG"
+        ws_deg.append(["Gene", "logFC", "P.Value", "FDR", "c1", "c2", "c3"])
+        for i in range(5000):
+            p = rng.random()
+            ws_deg.append([f"G{i}", rng.gauss(0, 1.5), p, min(1.0, p * 1.2), rng.gammavariate(2.0, 50.0), rng.gammavariate(2.0, 50.0), rng.gammavariate(2.0, 50.0)])
+        ws_pct = wb_d.create_sheet("Flow_Pct")
+        ws_pct.append(["Sample", "CD8+ %"])
+        for idx, val in enumerate([45.2, 52.1, 48.7, 0.49, 55.0, 51.3, 47.8, 50.2]):
+            ws_pct.append([f"S{idx + 1}", val])
+        wb_d.save(d_deg / "Source_Data.xlsx")
+
+        pf_deg = json.loads(self._run_tool("preflight", "--root", str(d_deg), "--run-id", "pr1-deg").stdout)
+        scan_deg = json.loads(Path(pf_deg["scan_summary_path"]).read_text(encoding="utf-8"))
+        f100 = scan_deg["tabular"]["factor100_suspects"]
+        deg_fps = [x for x in f100 if x["sheet"] == "DEG"]
+        pct_hits = [x for x in f100 if x["sheet"] == "Flow_Pct"]
+        self.assertEqual(len(deg_fps), 0, f"Continuous DEG counts must produce 0 factor100 FPs, got: {deg_fps[:5]}")
+        self.assertEqual(len(pct_hits), 1, f"Real percentage column must catch 0.49, got: {pct_hits}")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr1-deg", "--manifest", pf_deg["manifest_path"], "--lock-token", pf_deg["lock_token"]).returncode, 0)
+
+    def test_pr1_round1_codex_hardening(self):
+        """Regression tests for ALL Codex gpt-6.3-astra Round-1 findings (P0 #1, P1 #2-#10, P2 #11-#18)."""
+        import fitz
+        import openpyxl
+
+        # 1. P0 #1 + P2 #14: factor100 accounted in GO gate; per-coord mean accounting (E2 does NOT clear E3);
+        #    Concentration does NOT match 'ratio'/'rate'; bidirectional fraction col catches 49!
+        d1 = self.base / "codex_r1_det"
+        d1.mkdir()
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Means"
+        ws.append(["Group", "r1", "r2", "r3", "Mean"])
+        ws.append(["G1", 10, 12, 14, 99.0])  # E2 wrong
+        ws.append(["G2", 20, 22, 24, 88.0])  # E3 wrong
+        ws_c = wb.create_sheet("Conc")
+        ws_c.append(["Sample", "Concentration"])
+        for i in range(60):
+            ws_c.append([f"S{i}", 1.0 if i == 0 else (20.0 + i * 2.0)])
+        ws_f = wb.create_sheet("Frac")
+        ws_f.append(["Sample", "Survival Fraction"])
+        for i, v in enumerate([0.45, 0.52, 0.48, 49.0, 0.51, 0.47, 0.50, 0.49]):
+            ws_f.append([f"S{i}", v])
+        wb.save(d1 / "Source_Data.xlsx")
+
+        pf1 = json.loads(self._run_tool("preflight", "--root", str(d1), "--run-id", "cr1-1").stdout)
+        scan1 = json.loads(Path(pf1["scan_summary_path"]).read_text(encoding="utf-8"))
+        f100 = scan1["tabular"]["factor100_suspects"]
+        self.assertFalse(any(x["sheet"] == "Conc" for x in f100), f"Concentration must NOT trigger factor100: {f100}")
+        self.assertTrue(any(x["sheet"] == "Frac" and x["direction"] == "extra_x100" for x in f100), f"Fraction col must catch 49.0: {f100}")
+
+        # Retract ONLY E2 (not E3, not Frac) -> MUST stay FIX (never GO!)
+        f_retract_e2 = self.base / "cr1_ret_e2.json"
+        f_retract_e2.write_text(json.dumps({
+            "run_id": "cr1-1", "manifest_fingerprint": pf1["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "retracted_notes": ["Source_Data.xlsx / Means E2 的均值偏差已核对撤回"],
+            "coverage": [{"item": "Source_Data.xlsx", "source_files": "Source_Data.xlsx", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_e2 = json.loads(self._run_tool("export-report", "--findings", str(f_retract_e2), "--manifest", pf1["manifest_path"], "--out-dir", pf1["out_dir"], "--clean").stdout)
+        self.assertEqual(o_e2["decision"], "FIX")
+        b_e2 = json.loads(Path(o_e2["bundle_path"]).read_text(encoding="utf-8"))
+        self.assertTrue(any("E3" in lim for lim in b_e2["limitations"]), b_e2["limitations"])
+        self.assertTrue(any("Frac" in lim for lim in b_e2["limitations"]), b_e2["limitations"])
+        # Coverage disclosure must NOT claim manuscript StatCheck ran on spreadsheet-only package (P1 #4)!
+        self.assertFalse(any("StatCheck" in c for c in b_e2["coverage_disclosure"]["checked_automatically"]))
+        self.assertEqual(self._run_tool("unlock", "--run-id", "cr1-1", "--manifest", pf1["manifest_path"], "--lock-token", pf1["lock_token"]).returncode, 0)
+
+        # 2. P1 #7: Official export FAILS if active lock was already released!
+        r_after_unl = self._run_tool("export-report", "--findings", str(f_retract_e2), "--manifest", pf1["manifest_path"], "--out-dir", pf1["out_dir"], "--clean")
+        self.assertEqual(r_after_unl.returncode, 2, f"Official export without active lock must fail: {r_after_unl.stdout}")
+
+        # 3. P1 #3: Vector-only figure PDF (no raster images, no printed P values) MUST still render!
+        d_vec = self.base / "codex_r1_vec"
+        (d_vec / "figures").mkdir(parents=True)
+        vp = d_vec / "figures" / "All_Figures.pdf"
+        vdoc = fitz.open()
+        for i in range(3):
+            pg = vdoc.new_page()
+            pg.insert_text((50, 50), f"Fig. {i + 1} vector plot")
+            shp = pg.new_shape()
+            for k in range(10):
+                shp.draw_line((60 + k * 10, 100), (60 + k * 10, 200))
+            shp.finish(color=(0, 0, 0))
+            shp.commit()
+        vdoc.save(vp)
+        vdoc.close()
+        pf_v = json.loads(self._run_tool("preflight", "--root", str(d_vec), "--run-id", "cr1-vec", "--dpi", "100").stdout)
+        fidx_v = json.loads(Path(pf_v["figures_index_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(fidx_v["rendered_page_count"], 3, f"Vector-only figure PDF must render all 3 pages: {fidx_v}")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "cr1-vec", "--manifest", pf_v["manifest_path"], "--lock-token", pf_v["lock_token"]).returncode, 0)
+
+        # 4. P1 #5: raw/plate.txt MUST be disclosed as unparsed scientific file (GO_WITH_DISCLOSURES, never bare GO!)
+        d_raw = self.base / "codex_r1_rawtxt"
+        (d_raw / "raw").mkdir(parents=True)
+        (d_raw / "raw" / "plate.txt").write_text("Well\tOD450\nA1\t0.512\n", encoding="utf-8")
+        pf_r = json.loads(self._run_tool("preflight", "--root", str(d_raw), "--run-id", "cr1-raw").stdout)
+        f_r = self.base / "cr1_raw.json"
+        f_r.write_text(json.dumps({
+            "run_id": "cr1-raw", "manifest_fingerprint": pf_r["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "coverage": [{"item": "raw/plate.txt", "source_files": "raw/plate.txt", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_r = json.loads(self._run_tool("export-report", "--findings", str(f_r), "--manifest", pf_r["manifest_path"], "--out-dir", pf_r["out_dir"], "--clean").stdout)
+        self.assertEqual(o_r["decision"], "GO_WITH_DISCLOSURES")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "cr1-raw", "--manifest", pf_r["manifest_path"], "--lock-token", pf_r["lock_token"]).returncode, 0)
+
+        # 5. P1 #10 & P2 #15: Saving Excel with '填写说明' active STILL reads '核查追踪表'; auto_filter covers A1:N*;
+        #    unverified candidate displays '待复核' (never '确认错误')!
+        d_xl = self.base / "codex_r1_xl"
+        d_xl.mkdir()
+        (d_xl / "data.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        pf_xl = json.loads(self._run_tool("preflight", "--root", str(d_xl), "--run-id", "cr1-xl").stdout)
+        f_cand = self.base / "cr1_cand.json"
+        f_cand.write_text(json.dumps({
+            "run_id": "cr1-xl", "manifest_fingerprint": pf_xl["manifest_fingerprint"], "manifest_revision": 0,
+            "partial": True, "audit_completed": False,
+            "findings": [{
+                "id": "U-01", "verification_status": "unverified", "severity": "高", "verdict": "确认错误",
+                "category": "统计", "location": "data.csv A2", "original_value": "1",
+                "description": "初筛异常", "evidence": "待复核", "suggestion": "核查",
+            }],
+            "coverage": [], "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_xl = json.loads(self._run_tool("export-report", "--findings", str(f_cand), "--manifest", pf_xl["manifest_path"], "--out-dir", pf_xl["out_dir"], "--partial", "--clean").stdout)
+        self.assertIn("[高 · 待复核] U-01", o_xl["summary_markdown"])
+        self.assertNotIn("[高 · 确认错误] U-01", o_xl["summary_markdown"])
+        self.assertIn("/workflow resume audit", o_xl["summary_markdown"])
+        wb_xl = openpyxl.load_workbook(o_xl["xlsx_path"])
+        self.assertTrue(wb_xl["核查追踪表"].auto_filter.ref.startswith("A1:N"), wb_xl["核查追踪表"].auto_filter.ref)
+        wb_xl["核查追踪表"]["K2"] = "已修正"
+        wb_xl["核查追踪表"]["L2"] = "已更新"
+        wb_xl.active = wb_xl.sheetnames.index("填写说明")
+        wb_xl.save(o_xl["xlsx_path"])
+        # Re-read with '填写说明' active MUST succeed!
+        r_rec = self._run_tool("recheck-diff", "--manifest", pf_xl["manifest_path"], "--prev-bundle", o_xl["bundle_path"], "--csv", o_xl["xlsx_path"], "--out", pf_xl["run_dir"])
+        self.assertEqual(r_rec.returncode, 0, r_rec.stdout)
+        self.assertEqual(json.loads(r_rec.stdout)["author_response_count"], 1)
+        self.assertEqual(self._run_tool("unlock", "--run-id", "cr1-xl", "--manifest", pf_xl["manifest_path"], "--lock-token", pf_xl["lock_token"]).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

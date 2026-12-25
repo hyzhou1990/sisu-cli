@@ -22,6 +22,10 @@
   "main": "dist/main.js",
   "files": [
     "dist",
+    "assets/paper-audit/workflows",
+    "assets/paper-audit/hooks/*.py",
+    "assets/paper-audit/skills",
+    "assets/paper-audit/tools/paper_audit.py",
     "README.md",
     "NOTICE",
     "third_party/grok-build",
