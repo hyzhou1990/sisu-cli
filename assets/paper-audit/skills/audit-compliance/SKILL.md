@@ -11,7 +11,7 @@ Apply this skill when the bundle includes a Reporting Summary, clinical/cohort t
 
 1. **Cross-document declaration consistency**:
    - Reconcile sample sizes (`n`), cohort denominators, animal age/sex/strain, software versions (e.g., Prism v8.0 vs v8.0.1), exclusion criteria ("no data excluded" vs threshold exclusions), and statistical test descriptions across Abstract, Main Text, Methods, Figure Legends, Supplementary Information, and Reporting Summary.
-   - Check antibody tables for duplicate RRIDs, host-species contradictions, and spelling errors.
+   - Check antibody tables for duplicate RRIDs, host-species contradictions, and spelling errors; verify deterministic hits in `scan_summary.json` (`accession_format_errors` for GEO/NCT/SRA/RRID, `primer_iupac_errors` for non-IUPAC nucleotide bases, and `cell_line_watchlist_hits` for ICLAC misidentified / non-verifiable cell lines such as `BGC-803`, `SMMC-7721`, `BEL-7402`).
 2. **Privacy, ethics & regulatory red flags (for human/clinical datasets)**:
    - Flag direct identifiers (names, phone numbers, national IDs, medical record numbers) and high-risk quasi-identifier combinations in local tables before public deposition.
    - Verify ethics approval / informed consent statements and Data Availability Statements match the actual data scope.
