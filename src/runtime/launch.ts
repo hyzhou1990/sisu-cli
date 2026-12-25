@@ -7,6 +7,7 @@ import { DEFAULT_API_BASE, ensureConversationId, readAuth, getSisuHome, sisuAuth
 import type { HttpClient } from '../http'
 import { grokBuildRoot } from './suite'
 import { openaiCompatUrl } from './adapter'
+import { syncPaperAuditAssets } from './auditAssets'
 
 const SCRATCH_DIRS = ['sessions', 'worktrees', 'hooks', 'logs'] as const
 
@@ -99,6 +100,15 @@ export function writeSisuGrokConfig(): string {
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
   if (!existing || existing.includes('sisu-managed grok-build')) {
     fs.writeFileSync(file, `${body}\n`, { encoding: 'utf8', mode: 0o600 })
+  }
+  try {
+    const auditSync = syncPaperAuditAssets(getSisuHome(), engine)
+    if (!auditSync.synced) {
+      process.stderr.write(`[sisu] warning: /audit assets sync skipped (${auditSync.reason || 'unknown'})\n`)
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`[sisu] warning: /audit assets sync failed (${msg})\n`)
   }
   return file
 }
@@ -355,7 +365,9 @@ export function sisuGrokBuildEnv(): NodeJS.ProcessEnv {
   setEnv(env, 'SISU_API_BASE', apiBase)
   setEnv(env, 'SISU_CLIENT_VERSION', SISU_CLIENT_VERSION)
   setEnv(env, 'GROK_SYSTEM_PROMPT_LABEL', 'SiSu')
-  setEnv(env, 'SISU_CONVERSATION_ID', ensureConversationId())
+  const convId = ensureConversationId()
+  setEnv(env, 'SISU_CONVERSATION_ID', convId)
+  setEnv(env, 'SISU_SESSION_ID', convId)
   setEnv(env, 'GROK_XAI_API_BASE_URL', runtime)
   setEnv(env, 'XAI_API_BASE_URL', runtime)
   setEnv(env, 'GROK_MODELS_BASE_URL', runtime)

@@ -1,0 +1,997 @@
+let meta = #{
+    name: "audit",
+    description: "One-click local paper data solidification & internal consistency audit across manuscript, Source Data, raw exports, WB PDFs, and code. Usage: /audit [--review] <paper-dir-or-file> [notes]",
+    when_to_use: "Audit local paper data integrity, source data consistency, raw-to-source lineage, or code reproducibility. /audit <dir-or-files>, /audit --review <dir>, /audit --recheck <dir>, 论文数据固化, 本地审核, 核查论文数据.",
+    phases: [
+        #{ title: "Inventory", detail: "Preflight env, run-scoped lock & SHA-256 manifest, deterministic scan, lineage, figures, and recheck diff" },
+        #{ title: "Parallel Audit", detail: "Run isolated execute-only audit lanes in parallel with bound domain Skills" },
+        #{ title: "Cross-Verify", detail: "Adversarially re-verify every candidate finding, drop false positives, and run optional author rebuttal" },
+        #{ title: "Export", detail: "Transactional staging, integrity gate, atomic publish (.docx/.xlsx/.csv/bundle), and run-owned unlock" },
+    ],
+};
+
+fn trimmed(s) {
+    if type_of(s) == "string" {
+        s.trim();
+        s
+    } else {
+        ""
+    }
+}
+
+let usage_help = "请提供待审核的本地论文目录或文件路径。\n\n"
+    + "常用示例：\n"
+    + "1. 标准一键审核：`/audit /Users/you/Desktop/paper_folder`\n"
+    + "2. 交互复核模式（先出草稿清单，回填修改后重核出终稿）：`/audit --review /Users/you/Desktop/paper_folder`\n"
+    + "3. 附口径说明或复查修改稿：`/audit --recheck /Users/you/Desktop/paper_folder 图2b采用单尾t检验`\n"
+    + "4. 可选参数：`--max-pages N`（默认 0 不限页数分批渲染，设 N>0 可限制渲染页数）、`--help`（显示本帮助）\n";
+
+fn is_ascii_digits(s) {
+    if type_of(s) != "string" || s == "" { return false; }
+    for ch in s.chars() {
+        if ch < '0' || ch > '9' { return false; }
+    }
+    true
+}
+
+fn split_shell_words(s) {
+    // Quote-aware tokenizer preserving single/double-quoted paths & notes (fixes P2 #11)
+    let words = [];
+    let cur = "";
+    let in_sq = false;
+    let in_dq = false;
+    let esc = false;
+    for ch in s.chars() {
+        if esc {
+            cur += ch;
+            esc = false;
+            continue;
+        }
+        if ch == '\\' && !in_sq {
+            cur += ch;
+            esc = true;
+            continue;
+        }
+        if ch == '\'' && !in_dq {
+            in_sq = !in_sq;
+            cur += ch;
+            continue;
+        }
+        if ch == '"' && !in_sq {
+            in_dq = !in_dq;
+            cur += ch;
+            continue;
+        }
+        if !in_sq && !in_dq && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+            if cur != "" {
+                words.push(cur);
+                cur = "";
+            }
+        } else {
+            cur += ch;
+        }
+    }
+    if cur != "" {
+        words.push(cur);
+    }
+    words
+}
+
+fn parse_audit_flags(s) {
+    let tokens = split_shell_words(s);
+    let remaining = [];
+    let interactive = false;
+    let recheck = false;
+    let show_help = false;
+    let max_pages = "";
+    let parse_error = "";
+    let parsing_flags = true;
+    let i = 0;
+    while i < tokens.len() {
+        let t = trimmed(tokens[i]);
+        i += 1;
+        if t == "" { continue; }
+        if parsing_flags {
+            if t == "--" {
+                parsing_flags = false;
+                continue;
+            }
+            if t == "--help" || t == "-h" || t == "help" {
+                show_help = true;
+                continue;
+            }
+            if t == "--review" || t == "--interactive" {
+                interactive = true;
+                continue;
+            }
+            if t == "--recheck" {
+                recheck = true;
+                continue;
+            }
+            if t == "--max-pages" {
+                if i >= tokens.len() {
+                    parse_error = "参数 `--max-pages` 缺少非负整数值（示例：`--max-pages 0` 或 `--max-pages 60`）。";
+                    break;
+                }
+                let val = trimmed(tokens[i]);
+                i += 1;
+                if !is_ascii_digits(val) {
+                    parse_error = "参数 `--max-pages` 的值无效：`" + val + "`（必须是 0 或正整数）。";
+                    break;
+                }
+                if max_pages != "" && max_pages != val {
+                    parse_error = "参数 `--max-pages` 存在冲突的重复取值：`" + max_pages + "` 与 `" + val + "`。";
+                    break;
+                }
+                max_pages = val;
+                continue;
+            }
+            if t.starts_with("--max-pages=") {
+                let val = t.sub_string(12);
+                if !is_ascii_digits(val) {
+                    parse_error = "参数 `--max-pages` 的值无效：`" + val + "`（必须是 0 或正整数）。";
+                    break;
+                }
+                if max_pages != "" && max_pages != val {
+                    parse_error = "参数 `--max-pages` 存在冲突的重复取值：`" + max_pages + "` 与 `" + val + "`。";
+                    break;
+                }
+                max_pages = val;
+                continue;
+            }
+            // First non-flag token starts the target path / notes; do NOT treat flags inside notes as CLI flags!
+            parsing_flags = false;
+        }
+        remaining.push(t);
+    }
+    let clean_target = "";
+    for r in remaining {
+        if clean_target != "" { clean_target += " "; }
+        clean_target += r;
+    }
+    #{
+        interactive: interactive,
+        recheck: recheck,
+        show_help: show_help,
+        max_pages: max_pages,
+        parse_error: parse_error,
+        clean_target: clean_target,
+    }
+}
+
+if args == () {
+    complete(#{
+        status: "usage",
+        report: usage_help,
+    });
+}
+
+let raw_input = "";
+if args.query != () {
+    raw_input = trimmed(args.query);
+} else if args.objective != () {
+    raw_input = trimmed(args.objective);
+} else if args.path != () {
+    raw_input = trimmed(args.path);
+} else if args.target != () {
+    raw_input = trimmed(args.target);
+}
+
+if raw_input == "" {
+    complete(#{
+        status: "usage",
+        report: usage_help,
+    });
+}
+
+let parsed_flags = parse_audit_flags(raw_input);
+if parsed_flags.parse_error != "" {
+    complete(#{
+        status: "usage",
+        report: "参数解析失败：" + parsed_flags.parse_error + "\n\n" + usage_help,
+    });
+}
+if parsed_flags.show_help || parsed_flags.clean_target == "" {
+    complete(#{
+        status: "usage",
+        report: usage_help,
+    });
+}
+
+// Discoverable CLI flags: support `--review`, `--interactive`, OR `args.interactive == true`!
+let interactive_rebuttal = parsed_flags.interactive;
+if args.interactive != () && args.interactive == true {
+    interactive_rebuttal = true;
+}
+let is_recheck_mode = parsed_flags.recheck;
+let max_pages_arg = if parsed_flags.max_pages != "" { " --max-pages " + parsed_flags.max_pages } else { "" };
+
+let tool_script = "${SISU_HOME:-${SISU_CLI_HOME:-$HOME/.sisu}}/tools/paper_audit/paper_audit.py";
+
+// =========================================================================
+// Phase 1: Preflight Env, Run-Scoped Lock, Manifest & Deterministic Scans
+// =========================================================================
+phase("Inventory");
+
+let inventory_schema = #{
+    "type": "object",
+    "properties": #{
+        "run_id": #{ "type": "string" },
+        "lock_token": #{ "type": "string" },
+        "run_dir": #{ "type": "string" },
+        "root_dir": #{ "type": "string" },
+        "readonly_mirror_dir": #{ "type": "string" },
+        "out_dir": #{ "type": "string" },
+        "manifest_path": #{ "type": "string" },
+        "scan_summary_path": #{ "type": "string" },
+        "lineage_report_path": #{ "type": "string" },
+        "figures_index_path": #{ "type": "string" },
+        "recheck_context_path": #{ "type": "string" },
+        "recheck_warning": #{ "type": "string" },
+        "python_bin": #{ "type": "string" },
+        "paper_title": #{ "type": "string" },
+        "user_notes": #{ "type": "string" },
+        "file_count": #{ "type": "integer" },
+        "coverage_incomplete": #{ "type": "boolean" },
+        "active_lanes": #{
+            "type": "array",
+            "items": #{ "type": "string" },
+        },
+        "scan_highlights": #{ "type": "string" },
+    },
+    "required": [
+        "run_id",
+        "lock_token",
+        "run_dir",
+        "root_dir",
+        "readonly_mirror_dir",
+        "out_dir",
+        "manifest_path",
+        "scan_summary_path",
+        "python_bin",
+        "paper_title",
+        "user_notes",
+        "file_count",
+        "coverage_incomplete",
+        "active_lanes",
+        "scan_highlights",
+    ],
+};
+
+// NOTE: Host engine `xai-grok-tools` grants `ToolKind::Execute` ONLY under `capability_mode: "execute"` (no file-edit tools)!
+let inv_prompt = "You are Phase 1 (Preflight, Inventory & Deterministic Scan) of the SiSu /audit workflow.\n"
+    + (if is_recheck_mode { "MODE: RECHECK (`--recheck`). The user is re-auditing a revised paper package against a prior audit run and author tracking sheet. Prioritize checking `recheck_context_path` and `recheck_warning` from preflight!\n" } else { "" })
+    + "Parse the JSON-encoded user request below to extract: (a) the local paper directory or file path (strip CLI flags `--review`, `--interactive`, `--recheck`, surrounding quotes, backslash-escaped spaces, or `file://` prefixes), and (b) any user notes / rebuttal explanations / formula rules.\n"
+    + "NEVER modify, rename, or delete any original file in the paper directory. Always quote file paths and interpreter paths.\n\n"
+    + "Execute these deterministic commands via terminal:\n"
+    + "1. Run `python3 \"" + tool_script + "\" ensure-env` and capture the returned `python` executable (`$PY`). If `ok != true`, stop and report the error cleanly in Chinese. NEVER run bare system `pip install`.\n"
+    + "2. Run the unified preflight command: `\"$PY\" \"" + tool_script + "\" preflight --root \"<resolved_target_path>\" --note \"<user_notes>\"" + max_pages_arg + "` (pass `--session-id \"$SISU_SESSION_ID\"` if set).\n"
+    + "   - This single command atomically acquires the per-directory lock, builds an OS-enforced read-only mirror (`readonly_mirror_dir`, `chmod a-w`), computes SHA-256 manifest, runs `scan`, runs `lineage` & `figures` (chunked batch rendering, unlimited by default unless `--max-pages N` is passed) for active lanes, and runs `recheck-diff` if a prior bundle exists.\n"
+    + "   - If preflight returns exit code 3 (active lock), report the exact copyable `unlock` command from its JSON error and stop.\n"
+    + "   - If preflight fails after acquiring a lock, it auto-releases its lock.\n"
+    + "3. Return the structured JSON with exact paths (`readonly_mirror_dir`, `lineage_report_path`, `figures_index_path`, `recheck_context_path`, `recheck_warning` as empty strings if not generated) and `coverage_incomplete` directly from preflight JSON.\n\n"
+    + "<user-audit-request-json>\n" + json_encode(parsed_flags.clean_target) + "\n</user-audit-request-json>";
+
+let inv_res = agent(
+    inv_prompt,
+    #{
+        label: "audit-inventory",
+        capability_mode: "execute",
+        output_schema: inventory_schema,
+        phase: "Inventory",
+    },
+);
+
+if inv_res == () || inv_res.success != true || inv_res.output == () {
+    complete(#{
+        status: "failed",
+        report: "Phase 1（环境预检、文件盘点与确定性扫描）未能完成。\n请检查：\n1. 目标路径是否存在且包含可审查文件；\n2. 若提示目录被前一次任务锁定，请执行提示中的 `unlock` 命令后重试；\n3. 首次运行需要拉取 Python 依赖，请确认网络畅通。",
+    });
+}
+
+let inv = inv_res.output;
+let inv_run_id = if type_of(inv.run_id) == "string" && inv.run_id != "" { inv.run_id } else { "run-" + fingerprint(raw_input) };
+let inv_lock_token = if type_of(inv.lock_token) == "string" { inv.lock_token } else { "" };
+let inv_root_dir = if type_of(inv.root_dir) == "string" && inv.root_dir != "" { inv.root_dir } else { raw_input };
+let inv_mirror_dir = if type_of(inv.readonly_mirror_dir) == "string" { trimmed(inv.readonly_mirror_dir) } else { "" };
+if inv_mirror_dir == "" || inv_mirror_dir == inv_root_dir {
+    complete(#{
+        status: "failed",
+        run_id: inv_run_id,
+        report: "Phase 1 未能建立独立的只读保护镜像（readonly_mirror_dir 缺失或与原目录相同），为保证原稿零修改已中止后续审查泳道。",
+    });
+}
+let inv_out_dir = if type_of(inv.out_dir) == "string" && inv.out_dir != "" { inv.out_dir } else { inv_root_dir + "/_audit_output" };
+let inv_run_dir = if type_of(inv.run_dir) == "string" && inv.run_dir != "" { inv.run_dir } else { inv_out_dir + "/runs/" + inv_run_id };
+let inv_manifest_path = if type_of(inv.manifest_path) == "string" && inv.manifest_path != "" { inv.manifest_path } else { inv_run_dir + "/manifest.json" };
+let inv_scan_path = if type_of(inv.scan_summary_path) == "string" && inv.scan_summary_path != "" { inv.scan_summary_path } else { inv_run_dir + "/scan_summary.json" };
+let inv_lineage_path = if type_of(inv.lineage_report_path) == "string" { inv.lineage_report_path } else { "" };
+let inv_figures_path = if type_of(inv.figures_index_path) == "string" { inv.figures_index_path } else { "" };
+let inv_recheck_path = if type_of(inv.recheck_context_path) == "string" { inv.recheck_context_path } else { "" };
+let inv_recheck_warning = if type_of(inv.recheck_warning) == "string" { inv.recheck_warning } else { "" };
+let inv_python_bin = if type_of(inv.python_bin) == "string" && inv.python_bin != "" { inv.python_bin } else { "python3" };
+let inv_paper_title = if type_of(inv.paper_title) == "string" && inv.paper_title != "" { inv.paper_title } else { "论文数据固化与内部一致性审查报告" };
+let inv_user_notes = if type_of(inv.user_notes) == "string" { inv.user_notes } else { "" };
+let inv_file_count = if type_of(inv.file_count) == "i64" { inv.file_count } else { 0 };
+let scan_incomplete = if type_of(inv.coverage_incomplete) == "bool" { inv.coverage_incomplete } else { false };
+let active_lanes = ["lane_numeric_stats"];
+if type_of(inv.active_lanes) == "array" && inv.active_lanes.len() > 0 {
+    active_lanes = inv.active_lanes;
+}
+log("inventory complete: run=" + inv_run_id + " files=" + inv_file_count.to_string() + " lanes=" + json_encode(active_lanes) + " review=" + interactive_rebuttal.to_string());
+
+// =========================================================================
+// Phase 2: Dynamic Parallel Audit Lanes (Execute-Only Read-Only + Skills)
+// =========================================================================
+phase("Parallel Audit");
+
+let finding_item_schema = #{
+    "type": "object",
+    "properties": #{
+        "id": #{ "type": "string" },
+        "severity": #{ "type": "string", "enum": ["高", "中", "低"] },
+        "verdict": #{
+            "type": "string",
+            "enum": ["确认错误", "确认不一致", "需原始数据核实", "无法核实"],
+        },
+        "verification_status": #{
+            "type": "string",
+            "enum": ["verified", "unverified"],
+        },
+        "category": #{ "type": "string" },
+        "location": #{ "type": "string" },
+        "original_value": #{ "type": "string" },
+        "description": #{ "type": "string" },
+        "evidence": #{ "type": "string" },
+        "suggestion": #{ "type": "string" },
+    },
+    "required": [
+        "severity",
+        "verdict",
+        "category",
+        "location",
+        "original_value",
+        "description",
+        "evidence",
+        "suggestion",
+    ],
+};
+
+let coverage_item_schema = #{
+    "type": "object",
+    "properties": #{
+        "item": #{ "type": "string" },
+        "source_files": #{ "type": "string" },
+        "status": #{
+            "type": "string",
+            "enum": [
+                "已核查，未发现明确错误",
+                "已核查，发现明确错误或不一致",
+                "部分核查",
+                "无法核查",
+            ],
+        },
+        "note": #{ "type": "string" },
+    },
+    "required": ["item", "source_files", "status", "note"],
+};
+
+let lane_schema = #{
+    "type": "object",
+    "properties": #{
+        "lane": #{ "type": "string" },
+        "loaded_skills": #{
+            "type": "array",
+            "items": #{ "type": "string" },
+        },
+        "findings": #{
+            "type": "array",
+            "maxItems": 40,
+            "items": finding_item_schema,
+        },
+        "coverage": #{
+            "type": "array",
+            "maxItems": 60,
+            "items": coverage_item_schema,
+        },
+        "passed_controls": #{
+            "type": "array",
+            "maxItems": 30,
+            "items": #{ "type": "string" },
+        },
+        "limitations": #{
+            "type": "array",
+            "maxItems": 20,
+            "items": #{ "type": "string" },
+        },
+    },
+    "required": ["lane", "loaded_skills", "findings", "coverage", "passed_controls", "limitations"],
+};
+
+let skills_root = "${SISU_HOME:-${SISU_CLI_HOME:-$HOME/.sisu}}/engine/skills";
+let common_rules = "Strict rules:\n"
+    + "- Read-only inspection ONLY. Inspect paper files EXCLUSIVELY from the OS-enforced read-only mirror (`chmod a-w`): `" + inv_mirror_dir + "` (cite relative paths matching `manifest.json`). NEVER access or modify the original directory directly.\n"
+    + "- FIRST read the required Skill file(s) listed above and record their names in `loaded_skills`.\n"
+    + "- Use quoted Python (`\"" + inv_python_bin + "\" -c ...` read-only) or `\"" + inv_python_bin + "\" \"" + tool_script + "\" calc ...` for all arithmetic, mean/SD/SEM, ratio, t-test/ANOVA, and FDR recomputations; NEVER mentally estimate numbers.\n"
+    + "- Start from the deterministic findings already computed in `scan_summary.json` (including `statcheck_inconsistencies`, `grim_inconsistencies`, `summary_recompute_mismatches`, `fdr_lt_p_violations`, `prefilter_before_fdr`, `syntax_errors`, `overwrite_suspects`) — confirm or explain each one with domain context instead of repeating raw work.\n"
+    + "- Every finding MUST cite exact file, page/figure/panel, sheet, cell coordinates or code line numbers, raw values (verbatim), and recomputed result.\n"
+    + "- Strictly classify verdicts into: 确认错误 / 确认不一致 / 需原始数据核实 / 无法核实. Never accuse fraud; never fabricate missing data; verify preconditions (same denominator, multiple-testing family, rounding precision) before marking 确认错误.\n"
+    + "- Record verified-clean items in `passed_controls` and explicitly list uninspectable/truncated/uncached materials in `limitations`.\n"
+    + "- Respect user notes/rebuttal context if provided: " + json_encode(inv_user_notes) + "\n"
+    + "- OS-enforced read-only mirror directory: " + inv_mirror_dir + "\n"
+    + "- Manifest: " + inv_manifest_path + "\n"
+    + "- Deterministic scan summary: " + inv_scan_path + "\n"
+    + (if inv_lineage_path != "" { "- 3-tier lineage report: " + inv_lineage_path + "\n" } else { "" })
+    + (if inv_figures_path != "" { "- Figures/WB deterministic index & PNG renders: " + inv_figures_path + "\n" } else { "" })
+    + (if inv_recheck_path != "" { "- Prior run & live SHA-256 recheck context: " + inv_recheck_path + (if is_recheck_mode { " (RECHECK MODE: prioritize changed files & author responses!)" } else { "" }) + "\n" } else { "" })
+    + (if inv_recheck_warning != "" { "- Recheck tracking sheet warning: " + inv_recheck_warning + "\n" } else { "" });
+
+let jobs = [];
+for lane_name in active_lanes {
+    let focus_prompt = "";
+    if lane_name == "lane_numeric_stats" {
+        focus_prompt = "You are Lane A (Numeric & Statistical Recomputation).\n"
+            + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-bioinfo-stats/SKILL.md`.\n"
+            + "Inspect `scan_summary.json` and the Source Data / Supplementary Excel/CSV/PZFX workbooks.\n"
+            + "Focus on: (1) formula absence / hardcoded derived columns & `summary_recompute_mismatches`; (2) ratio, normalization, mean/SD/SEM, percentage-sum constraints (confirm identical denominator first); "
+            + "(3) `statcheck_inconsistencies`, `grim_inconsistencies` (integer scores/counts ONLY), and `fdr_lt_p_violations`; (4) exact cross-sheet duplicates (excluding expected lineage pass-through), consecutive repeated numbers, constant-ratio pairs, and ×100 transcription errors; "
+            + "(5) survival table 0/1 logic, euthanasia limits, and sample size n vs legends.\n";
+    } else if lane_name == "lane_wetlab_lineage" {
+        focus_prompt = "You are Lane B (Wet-Lab 3-Tier Data Lineage).\n"
+            + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-wetlab/SKILL.md`.\n"
+            + "Inspect `lineage_report.json` (including `detected_swaps`, `factor100_mismatches`, `value_mismatches`, and `alignment_mode`) and trace raw instrument exports -> processed intermediate Excel -> Source Data Excel.\n"
+            + "Distinguish `keyed_sample_metric_1to1` from `duplicate_key_fallback_multiset` and `unkeyed_multiset_candidate_only`. Summarize symmetric sample swaps cleanly (e.g., M07 <-> M09) instead of listing 6 fragmented cell mismatches.\n";
+    } else if lane_name == "lane_code_logic" {
+        focus_prompt = "You are Lane C (Code & Methods Reproducibility).\n"
+            + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-bioinfo-stats/SKILL.md`.\n"
+            + "Inspect all `.R`, `.py`, `.ipynb`, `.sh` files, `figure_code说明`, and repository URLs.\n"
+            + "Focus on: `syntax_errors`, `overwrite_suspects`, `prefilter_before_fdr` (filtering P<0.05 before `p.adjust`), Methods-to-code coverage gaps, inconsistent thresholding rules across scripts, positional indexing traps, and malformed accession IDs (GEO/PRJNA/RRID).\n";
+    } else if lane_name == "lane_figures_wb" {
+        focus_prompt = "You are Lane D (Figures & Unprocessed Western Blots).\n"
+            + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-wetlab/SKILL.md`.\n"
+            + "Inspect `figures_index.json` (including `vector_dot_count_advisory`, `pptx_pdf_n_mismatches`, `docx_pdf_n_mismatches`), rendered PNGs under `figure_renders/`, and unprocessed WB PDFs.\n"
+            + "Focus on: printed P values and axis labels/units vs Source Data, visible scatter point counts vs n (advisory clue, never declare error without checking overlap), panel-level legend mismatches across PDF/PPTX/DOCX, WB blot coverage & loading controls, and flagging Prism OLE / unrendered pages as 无法核实.\n";
+    } else {
+        focus_prompt = "You are Lane E (Claims, Sample Flow & Compliance Cross-Check).\n"
+            + "Required Skills to read first: `" + skills_root + "/paper-audit-core/SKILL.md` and `" + skills_root + "/audit-compliance/SKILL.md`.\n"
+            + "Cross-check manuscript text, abstract, Methods, figure legends, Supplementary Information, and Reporting Summary.\n"
+            + "Focus on: sample size n consistency, biological vs technical replicates, animal age/euthanasia compliance (e.g. tumor volume > Methods limit), gene/protein alias swaps, antibody RRID/species, accession ID format validity, privacy/ethics identifiers, CONSORT/STROBE/ARRIVE/STARD items, and ligature drops.\n";
+    }
+
+    jobs.push(#{
+        prompt: focus_prompt + "\n" + common_rules,
+        label: lane_name,
+        capability_mode: "execute",
+        output_schema: lane_schema,
+        phase: "Parallel Audit",
+    });
+}
+
+let lane_results = parallel(jobs);
+
+let all_findings = [];
+let all_coverage = [];
+let all_passed = [];
+let all_limitations = [];
+let loaded_skills_all = [];
+let lane_failed = false;
+let verifier_failed = false;
+let ckpt_failed = false;
+let partial_run = scan_incomplete;
+
+if inv_recheck_warning != "" {
+    all_limitations.push("作者追踪表读取告警：" + inv_recheck_warning);
+} else if is_recheck_mode && inv_recheck_path == "" {
+    all_limitations.push("用户以 `--recheck` 模式发起复查，但输出目录中未发现可比对的上一轮基线或追踪表，本次已按全量基线执行核查。");
+}
+if scan_incomplete {
+    all_limitations.push("Phase 1 确定性扫描存在文件截断、无缓存公式或读取失败（详见 scan_summary.json 的 coverage_warnings / read_errors），本次结果按部分覆盖标注。");
+}
+
+let idx = 0;
+if type_of(lane_results) == "array" {
+    for res in lane_results {
+        let lname = if idx < active_lanes.len() { active_lanes[idx] } else { "lane-" + idx.to_string() };
+        if res == () || res.success != true || res.output == () {
+            lane_failed = true;
+            partial_run = true;
+            all_limitations.push("泳道 " + lname + " 未能返回完整结构化结果，相关范围标记为部分核查。");
+            idx += 1;
+            continue;
+        }
+        let out = res.output;
+        if type_of(out.loaded_skills) == "array" {
+            for sk in out.loaded_skills {
+                loaded_skills_all.push(sk);
+            }
+        }
+        if type_of(out.findings) == "array" {
+            for f in out.findings {
+                if type_of(f) == "map" {
+                    f.lane = lname;
+                    f.verification_status = "unverified";
+                    all_findings.push(f);
+                }
+            }
+        }
+        if type_of(out.coverage) == "array" {
+            for c in out.coverage {
+                all_coverage.push(c);
+            }
+        }
+        if type_of(out.passed_controls) == "array" {
+            for p in out.passed_controls {
+                all_passed.push(p);
+            }
+        }
+        if type_of(out.limitations) == "array" {
+            for l in out.limitations {
+                all_limitations.push(l);
+            }
+        }
+        idx += 1;
+    }
+}
+
+let phase2_payload = #{
+    run_id: inv_run_id,
+    title: inv_paper_title,
+    partial: true,
+    unverified_fallback: true,
+    audit_completed: false,
+    loaded_skills: loaded_skills_all,
+    findings: all_findings,
+    coverage: all_coverage,
+    passed_controls: all_passed,
+    limitations: all_limitations,
+};
+let phase2_json = json_encode(phase2_payload);
+let phase2_scratch_path = write_scratch_file("phase2_checkpoint.json", phase2_json);
+
+// Persist Phase 2 checkpoint into run_dir/checkpoint.json immediately so StopCancelled recovers candidate findings!
+let ckpt_schema = #{
+    "type": "object",
+    "properties": #{
+        "ok": #{ "type": "boolean" },
+        "checkpoint_path": #{ "type": "string" },
+    },
+    "required": ["ok", "checkpoint_path"],
+};
+let p2_ckpt_prompt = "Persist the Phase 2 candidate findings checkpoint immediately for interrupt resilience (DO NOT modify original files):\n"
+    + "Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase \"Parallel Audit\" --input \"" + phase2_scratch_path + "\"`\n"
+    + "Return `ok` and `checkpoint_path`.";
+let p2_ckpt_res = agent(
+    p2_ckpt_prompt,
+    #{
+        label: "audit-p2-checkpoint",
+        capability_mode: "execute",
+        output_schema: ckpt_schema,
+        phase: "Parallel Audit",
+    },
+);
+if p2_ckpt_res == () || p2_ckpt_res.success != true || p2_ckpt_res.output == () || p2_ckpt_res.output.ok != true {
+    ckpt_failed = true;
+    partial_run = true;
+    all_limitations.push("Phase 2 候选发现检查点落盘失败，本次运行降级为阶段性草稿。");
+    log("warning: Phase 2 checkpoint persistence failed; downgrading to partial");
+}
+log("parallel audit complete: " + all_findings.len().to_string() + " candidate finding(s); scratch=" + phase2_scratch_path);
+
+// =========================================================================
+// Phase 3: Adversarial Cross-Verification (High Caps >= 5 Lanes Combined)
+// =========================================================================
+phase("Cross-Verify");
+
+let verified_schema = #{
+    "type": "object",
+    "properties": #{
+        "title": #{ "type": "string" },
+        "overall_conclusion": #{ "type": "string" },
+        "audit_completed": #{ "type": "boolean" },
+        "retracted_notes": #{
+            "type": "array",
+            "maxItems": 150,
+            "items": #{ "type": "string" },
+        },
+        "findings": #{
+            "type": "array",
+            "maxItems": 250,
+            "items": finding_item_schema,
+        },
+        "coverage": #{
+            "type": "array",
+            "maxItems": 360,
+            "items": coverage_item_schema,
+        },
+        "passed_controls": #{
+            "type": "array",
+            "maxItems": 180,
+            "items": #{ "type": "string" },
+        },
+        "limitations": #{
+            "type": "array",
+            "maxItems": 120,
+            "items": #{ "type": "string" },
+        },
+    },
+    "required": [
+        "title",
+        "overall_conclusion",
+        "audit_completed",
+        "retracted_notes",
+        "findings",
+        "coverage",
+        "passed_controls",
+        "limitations",
+    ],
+};
+
+// Pass candidate bundle by file path (avoid blowing context window on large bundles!)
+let verify_prompt = "You are Phase 3 (Adversarial Verifier) of the SiSu /audit paper solidification workflow.\n"
+    + "Read the candidate bundle file at `" + phase2_scratch_path + "` (contains " + all_findings.len().to_string() + " candidate finding(s), " + all_coverage.len().to_string() + " coverage item(s), " + all_passed.len().to_string() + " passed control(s)) and independently verify EVERY candidate finding EXCLUSIVELY against the OS-enforced read-only mirror (`chmod a-w`) at `" + inv_mirror_dir + "` using `\"" + inv_python_bin + "\"` read-only. NEVER access or modify files inside the original directory `" + inv_root_dir + "` directly.\n\n"
+    + "Verification protocol:\n"
+    + "1. Account for EVERY candidate finding AND every deterministic hit in `scan_summary.json` / `lineage_report.json` / `figures_index.json` (keep, merge duplicate, or retract with explicit filename + hit type + reason in `retracted_notes`). NEVER silently drop valid findings, coverage items, or passed controls.\n"
+    + "2. Assign clean sequential IDs (A-01.. for verified 确认错误/确认不一致; P-01.. for verified 需原始数据核实/无法核实) and set `verification_status: \"verified\"` on every verified item.\n"
+    + "3. Re-check high-risk findings directly against raw Excel cell ranges, headers, Methods formulas, and PDF text/legends inside `" + inv_mirror_dir + "`. RETRACT false positives caused by header shifts, legitimate shared controls, rounding, or valid alternative method formulas.\n"
+    + "4. Preserve exact mathematical formulas and raw values verbatim in `original_value` and `evidence`.\n"
+    + "5. Set `audit_completed: true` when verification finishes, and write a concise objective Chinese `overall_conclusion` (no diff prose against prior versions).\n\n"
+    + "OS-enforced read-only mirror directory: " + inv_mirror_dir + "\n"
+    + "Manifest: " + inv_manifest_path + "\n"
+    + "User notes: " + json_encode(inv_user_notes) + "\n"
+    + "Candidate bundle path: " + phase2_scratch_path;
+
+let verified_res = agent(
+    verify_prompt,
+    #{
+        label: "audit-verifier",
+        capability_mode: "execute",
+        output_schema: verified_schema,
+        phase: "Cross-Verify",
+    },
+);
+
+let final_bundle = #{
+    run_id: inv_run_id,
+    title: inv_paper_title,
+    partial: true,
+    unverified_fallback: true,
+    audit_completed: false,
+    overall_conclusion: "",
+    retracted_notes: [],
+    findings: all_findings,
+    coverage: all_coverage,
+    passed_controls: all_passed,
+    limitations: all_limitations,
+};
+
+if verified_res != () && verified_res.success == true && verified_res.output != () && type_of(verified_res.output.findings) == "array" {
+    final_bundle = verified_res.output;
+    final_bundle.run_id = inv_run_id;
+    final_bundle.partial = partial_run;
+    final_bundle.unverified_fallback = false;
+} else {
+    verifier_failed = true;
+    partial_run = true;
+    final_bundle.partial = true;
+    final_bundle.unverified_fallback = true;
+    final_bundle.audit_completed = false;
+    final_bundle.limitations.push("交叉复核阶段未完整返回，所有初筛发现保留在“待交叉复核候选项”中，不计入正式确认错误。");
+}
+
+let final_findings_json = json_encode(final_bundle);
+let verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
+
+// Always persist Phase 3 verified checkpoint immediately so interrupts after Cross-Verify recover verified findings!
+let p3_ckpt_prompt = "Persist the Phase 3 verified checkpoint immediately for interrupt resilience (DO NOT modify original files):\n"
+    + "Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Cross-Verify --input \"" + verified_scratch_path + "\"`\n"
+    + "Return `ok` and `checkpoint_path`.";
+let p3_ckpt_res = agent(
+    p3_ckpt_prompt,
+    #{
+        label: "audit-p3-checkpoint",
+        capability_mode: "execute",
+        output_schema: ckpt_schema,
+        phase: "Cross-Verify",
+    },
+);
+if p3_ckpt_res == () || p3_ckpt_res.success != true || p3_ckpt_res.output == () || p3_ckpt_res.output.ok != true {
+    ckpt_failed = true;
+    partial_run = true;
+    final_bundle.partial = true;
+    final_bundle.audit_completed = false;
+    final_bundle.limitations.push("Phase 3 复核检查点落盘失败，已降级为阶段性草稿。");
+    final_findings_json = json_encode(final_bundle);
+    verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
+}
+
+// Interactive rebuttal flow (`--review` or `interactive: true`):
+// Export draft XLSX + CSV BEFORE pausing, then re-hash LIVE files, refresh manifest & active_lanes,
+// re-scan & recompute `partial_run` (fixes P0-5!), and re-verify!
+if interactive_rebuttal {
+    let draft_prep_schema = #{
+        "type": "object",
+        "properties": #{
+            "ok": #{ "type": "boolean" },
+            "draft_xlsx_path": #{ "type": "string" },
+            "draft_csv_path": #{ "type": "string" },
+            "draft_bundle_path": #{ "type": "string" },
+        },
+        "required": ["ok", "draft_csv_path", "draft_bundle_path"],
+    };
+    let draft_prompt = "Export a draft tracking sheet (.xlsx & .csv) for author review from the saved Phase 3 checkpoint (DO NOT overwrite official bundle):\n"
+        + "1. Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" export-report --findings \"" + inv_run_dir + "/checkpoint.json\" --manifest \"" + inv_manifest_path + "\" --out-dir \"" + inv_out_dir + "\" --partial --clean`\n"
+        + "2. Return `ok`, `draft_xlsx_path` (`xlsx_path`), `draft_csv_path` (`csv_path`), and `draft_bundle_path` (`bundle_path`).";
+    let draft_res = agent(
+        draft_prompt,
+        #{
+            label: "audit-draft-prep",
+            capability_mode: "execute",
+            output_schema: draft_prep_schema,
+            phase: "Cross-Verify",
+        },
+    );
+    let draft_ok = draft_res != () && draft_res.success == true && draft_res.output != () && draft_res.output.ok == true;
+    if !draft_ok {
+        partial_run = true;
+        final_bundle.partial = true;
+        final_bundle.audit_completed = false;
+        final_bundle.limitations.push("交互复核草稿导出失败，已停止正式发布并保留阶段性草稿。");
+        final_findings_json = json_encode(final_bundle);
+        verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
+    } else {
+        let draft_xlsx = if type_of(draft_res.output.draft_xlsx_path) == "string" && draft_res.output.draft_xlsx_path != "" {
+            draft_res.output.draft_xlsx_path
+        } else {
+            inv_out_dir + "/核查追踪表_阶段性草稿.xlsx"
+        };
+        let draft_csv = if type_of(draft_res.output.draft_csv_path) == "string" && draft_res.output.draft_csv_path != "" {
+            draft_res.output.draft_csv_path
+        } else {
+            inv_out_dir + "/核查发现清单_阶段性草稿.csv"
+        };
+        let draft_bundle = if type_of(draft_res.output.draft_bundle_path) == "string" && draft_res.output.draft_bundle_path != "" {
+            draft_res.output.draft_bundle_path
+        } else {
+            inv_out_dir + "/solidification_bundle.partial.json"
+        };
+
+        let finding_count = if type_of(final_bundle.findings) == "array" { final_bundle.findings.len() } else { 0 };
+        await_user(
+            "verification",
+            "初版交叉复核草稿已导出（共 " + finding_count.to_string() + " 条记录）。\n"
+                + "• 推荐在 Excel 中填写追踪表：`" + draft_xlsx + "`（或编辑 `" + draft_csv + "`）\n"
+                + "• 也可直接修正原目录中的数据/脚本文件。\n"
+                + "• 完成后请运行 `/workflow resume audit` 恢复本工作流，系统将自动重算 SHA-256、刷新审查基线并发布干净终稿。"
+        );
+
+        // Step 3b-1: live SHA-256 re-hash, author response extraction (.xlsx or .csv), manifest refresh, and re-scan
+        let rehash_schema = #{
+            "type": "object",
+            "properties": #{
+                "ok": #{ "type": "boolean" },
+                "recheck_context_path": #{ "type": "string" },
+                "modified_count": #{ "type": "integer" },
+                "author_response_count": #{ "type": "integer" },
+                "manifest_refreshed": #{ "type": "boolean" },
+                "refreshed_coverage_incomplete": #{ "type": "boolean" },
+            },
+            "required": ["ok", "recheck_context_path", "modified_count", "author_response_count", "manifest_refreshed", "refreshed_coverage_incomplete"],
+        };
+        let rehash_prompt = "Run live recheck-diff after author review, refresh the manifest baseline if files changed, and re-run deterministic scans:\n"
+            + "1. Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" recheck-diff --manifest \"" + inv_manifest_path + "\" --prev-bundle \"" + draft_bundle + "\" --csv \"" + draft_xlsx + "\" --csv2 \"" + draft_csv + "\" --out \"" + inv_run_dir + "\"`.\n"
+            + "2. If `modified_count > 0` (or added/removed files exist), run `\"" + inv_python_bin + "\" \"" + tool_script + "\" refresh-manifest --manifest \"" + inv_manifest_path + "\"` (which preserves `manifest_initial.json`, updates `manifest.json`, and recomputes `active_lanes`), then re-run `scan`, plus `lineage` / `figures" + max_pages_arg + "` for every lane in the refreshed `active_lanes`.\n"
+            + "3. Set `refreshed_coverage_incomplete` to true ONLY if any active deterministic artifact (`scan_summary.json`, `lineage_report.json`, `figures_index.json`) currently reports `coverage_incomplete == true`.\n"
+            + "4. Return `ok`, `recheck_context_path`, `modified_count`, `author_response_count`, `manifest_refreshed`, `refreshed_coverage_incomplete`.";
+        let rehash_res = agent(
+            rehash_prompt,
+            #{
+                label: "audit-rebuttal-rehash",
+                capability_mode: "execute",
+                output_schema: rehash_schema,
+                phase: "Cross-Verify",
+            },
+        );
+        let rehash_ok = rehash_res != () && rehash_res.success == true && rehash_res.output != () && rehash_res.output.ok == true;
+        if !rehash_ok {
+            partial_run = true;
+            final_bundle.partial = true;
+            final_bundle.audit_completed = false;
+            final_bundle.limitations.push("交互复核实时重算 SHA-256 或刷新基线失败，已阻止发布正式版。");
+            final_findings_json = json_encode(final_bundle);
+            verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
+        } else {
+            // Recompute partial_run preserving lane_failed / verifier_failed / ckpt_failed (fixes P0-5 & N-P0-4!)
+            if type_of(rehash_res.output.refreshed_coverage_incomplete) == "bool" {
+                scan_incomplete = rehash_res.output.refreshed_coverage_incomplete;
+            }
+            partial_run = scan_incomplete || lane_failed || verifier_failed || ckpt_failed;
+            let reb_ctx = if type_of(rehash_res.output.recheck_context_path) == "string" && rehash_res.output.recheck_context_path != "" {
+                rehash_res.output.recheck_context_path
+            } else {
+                inv_run_dir + "/recheck_context.json"
+            };
+
+            // Step 3b-2: targeted rebuttal re-verification against refreshed OS-enforced read-only mirror
+            let rebuttal_prompt = "You are Phase 3b (Post-Rebuttal Verifier) of the SiSu /audit workflow.\n"
+                + "Inspect `" + reb_ctx + "` (live SHA-256 file diff + author tracking annotations) and re-verify affected findings EXCLUSIVELY against the refreshed OS-enforced read-only mirror (`chmod a-w`) at `" + inv_mirror_dir + "` using `\"" + inv_python_bin + "\"` read-only. NEVER access or modify files inside the original directory `" + inv_root_dir + "` directly.\n"
+                + "IMPORTANT: Carry forward ALL unaffected findings from `" + verified_scratch_path + "` verbatim — NEVER silently drop unaffected findings!\n"
+                + "If an author claimed a file was updated but `file_diff.unchanged` proves it is still byte-identical, state that explicitly.\n"
+                + "Retract disproven findings cleanly into `retracted_notes` (citing exact filename + hit type), promote verified-clean items to `passed_controls`, set `audit_completed: true`, and return a CLEAN standalone `verified_schema` JSON.\n\n"
+                + "OS-enforced read-only mirror directory (refreshed): " + inv_mirror_dir + "\n"
+                + "Prior verified checkpoint path: " + verified_scratch_path + "\n"
+                + "Manifest (author-refreshed if files changed): " + inv_manifest_path;
+
+            let rebuttal_res = agent(
+                rebuttal_prompt,
+                #{
+                    label: "audit-rebuttal-verifier",
+                    capability_mode: "execute",
+                    output_schema: verified_schema,
+                    phase: "Cross-Verify",
+                },
+            );
+            if rebuttal_res != () && rebuttal_res.success == true && rebuttal_res.output != () && type_of(rebuttal_res.output.findings) == "array" {
+                final_bundle = rebuttal_res.output;
+                final_bundle.run_id = inv_run_id;
+                final_bundle.partial = partial_run;
+                if partial_run {
+                    final_bundle.audit_completed = false;
+                }
+                final_bundle.unverified_fallback = false;
+                final_findings_json = json_encode(final_bundle);
+                verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
+                let p3b_ckpt_prompt = "Persist the Post-Rebuttal verified checkpoint bound to the refreshed manifest:\n"
+                    + "Run `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Post-Rebuttal --input \"" + verified_scratch_path + "\"`\n"
+                    + "Return `ok` and `checkpoint_path`.";
+                let p3b_ckpt_res = agent(
+                    p3b_ckpt_prompt,
+                    #{
+                        label: "audit-p3b-checkpoint",
+                        capability_mode: "execute",
+                        output_schema: ckpt_schema,
+                        phase: "Cross-Verify",
+                    },
+                );
+                if p3b_ckpt_res == () || p3b_ckpt_res.success != true || p3b_ckpt_res.output == () || p3b_ckpt_res.output.ok != true {
+                    partial_run = true;
+                    final_bundle.partial = true;
+                    final_bundle.audit_completed = false;
+                    final_bundle.limitations.push("作者回填复核检查点落盘失败，已阻止正式发布。");
+                    final_findings_json = json_encode(final_bundle);
+                    verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
+                }
+            } else {
+                partial_run = true;
+                final_bundle.partial = true;
+                final_bundle.audit_completed = false;
+                final_bundle.limitations.push("作者回填后的定向复核阶段未完整返回，已阻止发布正式版。");
+                final_findings_json = json_encode(final_bundle);
+                verified_scratch_path = write_scratch_file("verified_findings.json", final_findings_json);
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Phase 4: Transactional Deterministic Export & Run-Owned Integrity Unlock
+// =========================================================================
+phase("Export");
+
+let export_schema = #{
+    "type": "object",
+    "properties": #{
+        "published": #{ "type": "boolean" },
+        "decision": #{ "type": "string" },
+        "docx_path": #{ "type": "string" },
+        "xlsx_path": #{ "type": "string" },
+        "csv_path": #{ "type": "string" },
+        "bundle_path": #{ "type": "string" },
+        "integrity_ok": #{ "type": "boolean" },
+        "unlock_ok": #{ "type": "boolean" },
+        "confirmed_count": #{ "type": "integer" },
+        "unverified_count": #{ "type": "integer" },
+        "need_raw_count": #{ "type": "integer" },
+        "unverifiable_count": #{ "type": "integer" },
+        "summary_markdown": #{ "type": "string" },
+    },
+    "required": [
+        "published",
+        "decision",
+        "docx_path",
+        "xlsx_path",
+        "csv_path",
+        "bundle_path",
+        "integrity_ok",
+        "unlock_ok",
+        "confirmed_count",
+        "unverified_count",
+        "need_raw_count",
+        "unverifiable_count",
+        "summary_markdown",
+    ],
+};
+
+let partial_flag = if final_bundle.partial { " --partial" } else { "" };
+let lock_token_flag = if inv_lock_token != "" { " --lock-token \"" + inv_lock_token + "\"" } else { "" };
+let export_prompt = "You are Phase 4 (Transactional Export & Integrity Unlock) of the SiSu /audit workflow.\n"
+    + "NEVER modify any original file in `" + inv_root_dir + "`. NEVER hand-rewrite or re-transcribe the findings JSON — pass the exact scratch file path directly to the deterministic CLI.\n\n"
+    + "Steps:\n"
+    + "1. Persist the authoritative checkpoint: `\"" + inv_python_bin + "\" \"" + tool_script + "\" save-checkpoint --run-dir \"" + inv_run_dir + "\" --run-id \"" + inv_run_id + "\" --phase Export --input \"" + verified_scratch_path + "\"`.\n"
+    + "2. Run deterministic transactional export: `\"" + inv_python_bin + "\" \"" + tool_script + "\" export-report --findings \"" + inv_run_dir + "/checkpoint.json\" --manifest \"" + inv_manifest_path + "\" --out-dir \"" + inv_out_dir + "\" --clean" + partial_flag + "`.\n"
+    + "3. ALWAYS run run-owned unlock & final integrity check (even if step 2 fails, so the directory lock is never leaked!): `\"" + inv_python_bin + "\" \"" + tool_script + "\" unlock --run-id \"" + inv_run_id + "\" --manifest \"" + inv_manifest_path + "\"" + lock_token_flag + "`.\n"
+    + "4. Read exact fields (`published`, `decision`, `integrity_ok`, `unlock_ok` = unlock exit 0 & `ok == true`, `docx_path`, `xlsx_path`, `csv_path`, `bundle_path`, `counts`, and the deterministic `summary_markdown`) from the JSON outputs and return `export_schema`. Use the deterministic `summary_markdown` returned by `export-report` verbatim; if `integrity_ok == false` or `unlock_ok == false`, report the failure prominently.\n";
+
+let export_res = agent(
+    export_prompt,
+    #{
+        label: "audit-exporter",
+        capability_mode: "execute",
+        output_schema: export_schema,
+        phase: "Export",
+    },
+);
+
+if export_res == () || export_res.success != true || export_res.output == () {
+    let unlock_cmd_str = "\"" + inv_python_bin + "\" \"" + tool_script + "\" unlock --run-id \"" + inv_run_id + "\" --manifest \"" + inv_manifest_path + "\"" + lock_token_flag;
+    let emergency_unlock_schema = #{
+        "type": "object",
+        "properties": #{ "unlock_ok": #{ "type": "boolean" } },
+        "required": ["unlock_ok"],
+    };
+    let eu_res = agent(
+        "Emergency unlock after exporter failure. Run ONLY this exact command and return `unlock_ok`: `" + unlock_cmd_str + "`",
+        #{
+            label: "audit-emergency-unlock",
+            capability_mode: "execute",
+            output_schema: emergency_unlock_schema,
+            phase: "Export",
+        },
+    );
+    let eu_ok = eu_res != () && eu_res.success == true && eu_res.output != () && eu_res.output.unlock_ok == true;
+    complete(#{
+        status: "failed",
+        run_id: inv_run_id,
+        manifest_path: inv_manifest_path,
+        out_dir: inv_out_dir,
+        scratch_findings: verified_scratch_path,
+        unlock_ok: eu_ok,
+        report: if eu_ok {
+            "确定性报告导出失败，目录只读锁已自动安全释放。请检查日志或运行产物后重试。"
+        } else {
+            "确定性报告导出失败。若目录仍处于锁定状态，请运行：\n`" + unlock_cmd_str + "`"
+        },
+    });
+}
+
+let exp = export_res.output;
+let exp_integrity = if type_of(exp.integrity_ok) == "bool" { exp.integrity_ok } else { false };
+let exp_published = if type_of(exp.published) == "bool" { exp.published } else { false };
+let exp_unlock = if type_of(exp.unlock_ok) == "bool" { exp.unlock_ok } else { false };
+
+let final_status = if !exp_integrity || !exp_unlock {
+    "integrity_failed"
+} else if !exp_published {
+    "failed"
+} else if final_bundle.partial {
+    "partial"
+} else {
+    "completed"
+};
+
+complete(#{
+    status: final_status,
+    decision: exp.decision,
+    run_id: inv_run_id,
+    published: exp_published,
+    integrity_ok: exp_integrity,
+    unlock_ok: exp_unlock,
+    docx_path: exp.docx_path,
+    xlsx_path: exp.xlsx_path,
+    csv_path: exp.csv_path,
+    bundle_path: exp.bundle_path,
+    confirmed_count: exp.confirmed_count,
+    unverified_count: exp.unverified_count,
+    need_raw_count: exp.need_raw_count,
+    unverifiable_count: exp.unverifiable_count,
+    report: exp.summary_markdown,
+});

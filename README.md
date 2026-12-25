@@ -67,6 +67,21 @@ sisu history
 sisu logout
 ```
 
+## Paper Audit (`/audit`)
+
+Inside the interactive SiSu TUI, run `/audit` to perform local, read-only paper data solidification and internal consistency verification across manuscripts (`.docx`/`.pdf`), Source Data (`.xlsx`/`.csv`), raw instrument exports, unprocessed Western blot PDFs, and analysis scripts (`.R`/`.py`/`.ipynb`):
+
+```
+/audit /path/to/paper_folder
+/audit --review /path/to/paper_folder
+/audit --recheck /path/to/paper_folder "Fig 2b uses one-tailed t-test"
+/audit --help
+```
+
+- **Read-only protection**: Creates a per-directory lock, OS read-only mirror (`chmod a-w`), SHA-256 baseline manifest, and post-staging integrity verification before publishing. Original manuscript and data files are never modified.
+- **Deliverables**: Outputs an A4 Word report (`论文数据固化核查报告.docx`), an Excel author-tracking workbook (`核查追踪表.xlsx` with dropdown status & guidance sheet), CSV checklist, and immutable solidification bundle under `<paper_folder>/_audit_output/`.
+- **Interactive & recheck loop**: Fill author responses in `核查追踪表.xlsx` and re-run `/audit --recheck <dir>` to diff modified files and re-verify fixes.
+
 ## Publish
 
 1. Add repository secret `NPM_TOKEN` (npm automation token with publish rights to `sisu`).
