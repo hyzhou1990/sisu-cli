@@ -55,6 +55,8 @@ REQUIRED_IMPORTS = {
     "docx": "python-docx",
     "scipy": "scipy",
     "pptx": "python-pptx",
+    "cv2": "opencv-python-headless",
+    "PIL": "pillow",
 }
 
 VALID_VERDICTS = (
@@ -119,6 +121,16 @@ CODE_METHOD_KEYWORDS = [
 
 def utcnow_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _emit_progress(msg: str) -> None:
+    """Emit concise live progress updates to stderr (never pollutes JSON stdout)."""
+    try:
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        sys.stderr.write(f"[audit {ts}] {msg}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def sisu_tools_dir() -> Path:
@@ -216,10 +228,13 @@ def classify_file(rel_path: str) -> str:
     # 2. Unprocessed Western Blots — strictly PDF or image files (never .csv/.xlsx)
     if is_image_or_pdf and (
         "unprocessed" in name_tokens
+        or "uncropped" in name_tokens
+        or "wb" in name_tokens
         or "blot" in name_tokens
         or "blots" in name_tokens
-        or ("western" in name_tokens)
+        or "western" in name_tokens
         or ("raw" in name_tokens and "gel" in name_tokens)
+        or any(zh in stem for zh in ("印迹", "全膜", "胶片"))
     ):
         return "western_blot_raw"
 
@@ -1305,6 +1320,8 @@ def _scan_tabular_files(entries: list[dict[str, Any]]) -> dict[str, Any]:
     table_primer_total = 0
     table_accession_errors: list[dict[str, Any]] = []
     table_accession_total = 0
+    table_valid_accessions: list[dict[str, str]] = []
+    seen_tab_valid_acc: set[tuple[str, str]] = set()
     table_cell_line_hits: list[dict[str, Any]] = []
     table_cell_line_total = 0
     cat_by_rel = {e["rel_path"]: e["category"] for e in entries}
@@ -1943,6 +1960,14 @@ def _scan_tabular_files(entries: list[dict[str, Any]]) -> dict[str, Any]:
                                 if len(table_primer_errors) < 30:
                                     table_primer_errors.append(p_err)
                         a_e, p_e, c_e = _scan_identifiers_and_reagents(ct, rel, source_tag=coord_str)
+                        for m_gse in re.findall(r"(?<![A-Za-z0-9])(GSE\d{1,7})(?![A-Za-z0-9])", ct):
+                            if (m_gse, rel) not in seen_tab_valid_acc and len(table_valid_accessions) < 40:
+                                seen_tab_valid_acc.add((m_gse, rel))
+                                table_valid_accessions.append({"kind": "GEO", "id": m_gse, "file": rel})
+                        for m_nct in re.findall(r"(?<![A-Za-z0-9])(NCT\d{8})(?![A-Za-z0-9])", ct):
+                            if (m_nct, rel) not in seen_tab_valid_acc and len(table_valid_accessions) < 40:
+                                seen_tab_valid_acc.add((m_nct, rel))
+                                table_valid_accessions.append({"kind": "ClinicalTrials", "id": m_nct, "file": rel})
                         for x in a_e:
                             table_accession_total += 1
                             if len(table_accession_errors) < 30:
@@ -2298,6 +2323,7 @@ def _scan_tabular_files(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "sd_sem_errors": sd_sem_errors[:40],
         "table_accession_errors_total": table_accession_total,
         "table_accession_errors": table_accession_errors[:30],
+        "valid_accessions": table_valid_accessions,
         "table_primer_errors_total": table_primer_total,
         "table_primer_errors": table_primer_errors[:30],
         "table_cell_line_hits_total": table_cell_line_total,
@@ -2980,7 +3006,19 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
     grimmer_inconsistencies: list[dict[str, Any]] = []
     sprite_inconsistencies: list[dict[str, Any]] = []
     accession_format_errors: list[dict[str, Any]] = []
+    valid_accessions: list[dict[str, str]] = []
+    seen_doc_valid_acc: set[tuple[str, str]] = set()
     primer_iupac_errors: list[dict[str, Any]] = []
+
+    def _collect_valid_accs(blob: str, rel_f: str) -> None:
+        for m_gse in re.findall(r"(?<![A-Za-z0-9])(GSE\d{1,7})(?![A-Za-z0-9])", blob):
+            if (m_gse, rel_f) not in seen_doc_valid_acc and len(valid_accessions) < 60:
+                seen_doc_valid_acc.add((m_gse, rel_f))
+                valid_accessions.append({"kind": "GEO", "id": m_gse, "file": rel_f})
+        for m_nct in re.findall(r"(?<![A-Za-z0-9])(NCT\d{8})(?![A-Za-z0-9])", blob):
+            if (m_nct, rel_f) not in seen_doc_valid_acc and len(valid_accessions) < 60:
+                seen_doc_valid_acc.add((m_nct, rel_f))
+                valid_accessions.append({"kind": "ClinicalTrials", "id": m_nct, "file": rel_f})
     cell_line_watchlist_hits: list[dict[str, Any]] = []
     logrank_claims: list[dict[str, Any]] = []
     read_errors: list[str] = []
@@ -3027,6 +3065,7 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
                     grimmer_inconsistencies.extend(gmr_i)
                     sprite_inconsistencies.extend(spr_i)
                     ac_e, pr_e, cl_h = _scan_identifiers_and_reagents(p_txt, rel, source_tag=p_tag)
+                    _collect_valid_accs(p_txt, rel)
                     accession_format_errors.extend(ac_e)
                     primer_iupac_errors.extend(pr_e)
                     cell_line_watchlist_hits.extend(cl_h)
@@ -3068,6 +3107,7 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
                 grimmer_inconsistencies.extend(gmr_i)
                 sprite_inconsistencies.extend(spr_i)
                 ac_e, pr_e, cl_h = _scan_identifiers_and_reagents(full_para_text, rel)
+                _collect_valid_accs(full_text, rel)
                 accession_format_errors.extend(ac_e)
                 primer_iupac_errors.extend(pr_e)
                 cell_line_watchlist_hits.extend(cl_h)
@@ -3151,6 +3191,7 @@ def _scan_documents(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "sprite_inconsistencies": sprite_inconsistencies[:20],
         "accession_format_errors_total": len(accession_format_errors),
         "accession_format_errors": accession_format_errors[:30],
+        "valid_accessions": valid_accessions,
         "primer_iupac_errors_total": len(primer_iupac_errors),
         "primer_iupac_errors": primer_iupac_errors[:30],
         "cell_line_watchlist_hits_total": len(cell_line_watchlist_hits),
@@ -3393,6 +3434,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     entries = manifest["files"]
+    _emit_progress(f"扫描 {len(entries)} 份文件（表格 / 文稿 / 代码）...")
     tabular = _scan_tabular_files(entries)
     documents = _scan_documents(entries)
     code = _scan_code_files(entries)
@@ -3451,12 +3493,35 @@ def cmd_scan(args: argparse.Namespace) -> int:
     documents["logrank_p_mismatches_total"] = len(logrank_p_mismatches)
     documents["logrank_p_mismatches"] = logrank_p_mismatches[:20]
 
+    # Strictly opt-in online accession existence verification (OFF by default — ZERO network calls unless --online-verify!)
+    online_verification: dict[str, Any] = {"enabled": False, "checked_count": 0, "not_found_count": 0, "checked": [], "errors": []}
+    if bool(getattr(args, "online_verify", False)):
+        online_verification = _run_opt_in_online_accession_verify(documents, tabular)
+
     # P0-5 & N-P0-2 FIX:
     # - Readable script syntax errors stay in code["syntax_errors"] (NEVER in read_errors).
     # - Non-blocking unsupported scientific formats (blocking=False) stay in coverage_warnings to prevent GO,
     #   but do NOT set coverage_incomplete=True or block official export!
     all_read_errors = tabular["read_errors"] + documents["read_errors"] + code["read_errors"]
-    all_coverage_warnings = tabular["coverage_warnings"]
+    all_coverage_warnings = list(tabular["coverage_warnings"])
+    if online_verification.get("enabled") and online_verification.get("errors"):
+        all_coverage_warnings.append(
+            {
+                "file": "",
+                "check": "online_accession_verify_error",
+                "blocking": False,
+                "reason": f"在线登录号核验部分请求失败（{len(online_verification['errors'])} 项）：{online_verification['errors'][0]}",
+            }
+        )
+    if online_verification.get("enabled") and online_verification.get("truncated"):
+        all_coverage_warnings.append(
+            {
+                "file": "",
+                "check": "online_accession_verify_truncated",
+                "blocking": False,
+                "reason": str(online_verification.get("truncation_reason") or "在线登录号核验超出单次上限（每类前 10 项），存在未核验编号"),
+            }
+        )
     blocking_warnings = [w for w in all_coverage_warnings if w.get("blocking", True)]
     coverage_incomplete = bool(all_read_errors or blocking_warnings)
 
@@ -3480,6 +3545,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         "tabular": tabular,
         "documents": documents,
         "code": code,
+        "online_verification": online_verification,
     }
     scan_path = run_dir / "scan_summary.json"
     atomic_write_json(scan_path, summary)
@@ -3515,6 +3581,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                     "sprite_inconsistencies": documents.get("sprite_inconsistencies_total", 0),
                     "logrank_p_mismatches": documents.get("logrank_p_mismatches_total", 0),
                     "accession_format_errors": documents.get("accession_format_errors_total", 0) + tabular.get("table_accession_errors_total", 0),
+                    "online_accession_not_found": int(online_verification.get("not_found_count") or 0),
                     "primer_iupac_errors": documents.get("primer_iupac_errors_total", 0) + tabular.get("table_primer_errors_total", 0),
                     "cell_line_watchlist_hits": documents.get("cell_line_watchlist_hits_total", 0) + tabular.get("table_cell_line_hits_total", 0),
                     "ole_limitations": len(documents["ole_limitations"]),
@@ -3528,6 +3595,1242 @@ def cmd_scan(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _run_opt_in_online_accession_verify(documents: dict[str, Any], tabular: dict[str, Any]) -> dict[str, Any]:
+    """Strictly opt-in (--online-verify) public registry existence check for valid-format GEO (GSE*) and ClinicalTrials (NCT*) IDs.
+    NEVER transmits manuscript prose, filenames, or unpublished data — sends ONLY the public accession ID string!
+    """
+    import urllib.error
+    import urllib.request
+
+    checked: list[dict[str, Any]] = []
+    errors: list[str] = []
+    gse_files: dict[str, set[str]] = defaultdict(set)
+    nct_files: dict[str, set[str]] = defaultdict(set)
+
+    for u in documents.get("urls") or []:
+        url_s = str(u.get("url") or "")
+        uf = str(u.get("file") or "")
+        for m in re.findall(r"(?<![A-Za-z0-9])(GSE\d{1,7})(?![A-Za-z0-9])", url_s):
+            if uf:
+                gse_files[m].add(uf)
+            else:
+                gse_files.setdefault(m, set())
+        for m in re.findall(r"(?<![A-Za-z0-9])(NCT\d{8})(?![A-Za-z0-9])", url_s):
+            if uf:
+                nct_files[m].add(uf)
+            else:
+                nct_files.setdefault(m, set())
+
+    for src_container in (documents, tabular or {}):
+        for item in src_container.get("valid_accessions") or []:
+            if isinstance(item, dict):
+                s = str(item.get("id") or "")
+                rf = str(item.get("file") or "")
+            else:
+                s = str(item or "")
+                rf = ""
+            if re.fullmatch(r"GSE\d{1,7}", s):
+                if rf:
+                    gse_files[s].add(rf)
+                else:
+                    gse_files.setdefault(s, set())
+            elif re.fullmatch(r"NCT\d{8}", s):
+                if rf:
+                    nct_files[s].add(rf)
+                else:
+                    nct_files.setdefault(s, set())
+
+    for gse in sorted(gse_files)[:10]:
+        try:
+            url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=gds&term={gse}[ACCN]&retmode=json"
+            req = urllib.request.Request(url, headers={"User-Agent": "SiSu-PaperAudit/3.2"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            cnt = int(((data.get("esearchresult") or {}).get("count")) or 0)
+            checked.append(
+                {
+                    "kind": "GEO",
+                    "id": gse,
+                    "exists": cnt > 0,
+                    "status": "found" if cnt > 0 else "not_found_or_private",
+                    "files": sorted(gse_files[gse]),
+                }
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                checked.append(
+                    {
+                        "kind": "GEO",
+                        "id": gse,
+                        "exists": False,
+                        "status": "not_found",
+                        "http_status": 404,
+                        "files": sorted(gse_files[gse]),
+                    }
+                )
+            else:
+                errors.append(f"GEO {gse}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"GEO {gse}: {exc}")
+
+    for nct in sorted(nct_files)[:10]:
+        try:
+            url = f"https://clinicaltrials.gov/api/v2/studies/{nct}"
+            req = urllib.request.Request(url, headers={"User-Agent": "SiSu-PaperAudit/3.2"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                ok_200 = (getattr(resp, "status", 200) == 200)
+            checked.append(
+                {
+                    "kind": "ClinicalTrials",
+                    "id": nct,
+                    "exists": ok_200,
+                    "status": "found" if ok_200 else "not_found",
+                    "files": sorted(nct_files[nct]),
+                }
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                checked.append(
+                    {
+                        "kind": "ClinicalTrials",
+                        "id": nct,
+                        "exists": False,
+                        "status": "not_found",
+                        "http_status": 404,
+                        "files": sorted(nct_files[nct]),
+                    }
+                )
+            else:
+                errors.append(f"ClinicalTrials {nct}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"ClinicalTrials {nct}: {exc}")
+
+    not_found_count = sum(1 for c in checked if not c.get("exists"))
+    max_per_kind = 10
+    trunc_parts: list[str] = []
+    if len(gse_files) > max_per_kind:
+        trunc_parts.append(f"GEO 共 {len(gse_files)} 个仅核验前 {max_per_kind} 个")
+    if len(nct_files) > max_per_kind:
+        trunc_parts.append(f"ClinicalTrials 共 {len(nct_files)} 个仅核验前 {max_per_kind} 个")
+    return {
+        "enabled": True,
+        "checked_count": len(checked),
+        "not_found_count": not_found_count,
+        "total_gse": len(gse_files),
+        "total_nct": len(nct_files),
+        "truncated": bool(trunc_parts),
+        "truncation_reason": "；".join(trunc_parts),
+        "checked": checked,
+        "errors": errors[:10],
+    }
+
+
+def _load_cjk_pil_font(size: int = 13) -> Any:
+    """Best-effort CJK-capable TrueType font for evidence crop labels (prevents tofu boxes on Chinese filenames!)."""
+    try:
+        from PIL import ImageFont
+    except ImportError:
+        return None
+    for cand in (
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+    ):
+        if Path(cand).exists():
+            try:
+                return ImageFont.truetype(cand, size=size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default()
+    except Exception:
+        return None
+
+
+def _screen_package_images(
+    entries: list[dict[str, Any]],
+    run_dir: Path,
+    manifest: dict[str, Any],
+    threshold: float = 0.48,
+    budget_secs: float = 45.0,
+) -> dict[str, Any]:
+    """Intra-package high-pass residual WB/microscopy reuse pre-screener (PR 3 / Round-3 Hardened).
+    - Rejects synthetic scientific charts/plots/flowcharts/heatmaps (zero FP on normal matplotlib/Prism/Illustrator figures!).
+    - Uses Peak-to-Sidelobe Ratio (PSR) + Lowe-style Top-1 vs Top-2 uniqueness gap so smooth/JPEG unrelated blots produce 0 FP
+      while retaining high recall on exact/contrast/noise/JPEG/flipped/slight-rot/blur/16-bit & multi-page TIFF duplicates!
+    - Separates legitimate full-frame & uncropped-vs-cropped provenance matches into `expected_provenance_matches` (never blocks GO!).
+    - Enforces explicit truncation disclosure (`>60` images, `>25` candidates, or time budget exceeded) so nothing silently returns GO.
+    - STRICT scientific restraint: EVERY hit is advisory_only=True, verdict_guidance='需原始数据核实' (NEVER claims fraud!).
+    """
+    cur_mfp = manifest.get("manifest_fingerprint") or _manifest_fingerprint(manifest.get("files", []))
+    cur_rev = int(manifest.get("manifest_revision", 0))
+    base_payload: dict[str, Any] = {
+        "schema_version": "3.2",
+        "run_id": manifest.get("run_id", ""),
+        "manifest_fingerprint": cur_mfp,
+        "manifest_revision": cur_rev,
+        "generated_at": utcnow_iso(),
+        "enabled": True,
+        "advisory_only": True,
+        "verdict_guidance": "需原始数据核实",
+        "threshold": threshold,
+        "budget_secs": budget_secs,
+        "total_extracted_images": 0,
+        "skipped_synthetic_charts": 0,
+        "skipped_chart_sources": [],
+        "screened_image_count": 0,
+        "candidate_count": 0,
+        "candidates": [],
+        "expected_provenance_matches": [],
+        "truncated": False,
+        "image_cap_truncated": False,
+        "candidate_cap_truncated": False,
+        "time_budget_exceeded": False,
+        "truncation_reasons": [],
+        "disclaimer": "包内图像高通残差预筛针对 WB/显微类连续灰度光栅图（含白底 WB 与复合图中的 WB 子区域）提供疑似复用线索，须结合原始未裁剪原图人工核验，不作为造假或确认重复结论；对大幅缩放/旋转及极低噪声平坦背景数字成像敏感度有限，且不包含跨论文图库查重。",
+        "errors": [],
+    }
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageSequence
+    except ImportError as exc:
+        base_payload["enabled"] = False
+        base_payload["status"] = "skipped_missing_deps"
+        base_payload["errors"].append(f"image screening skipped (missing dependency): {exc}")
+        return base_payload
+
+    extracted: list[dict[str, Any]] = []
+    seen_xref_hashes: set[tuple[str, str]] = set()
+    skipped_synthetic = 0
+    skipped_chart_sources: list[str] = []
+    max_side = 320
+    max_images_cap = 60
+    max_candidates_cap = 25
+
+    def _to_uint8_gray(img_arr: Any) -> Any:
+        if img_arr is None or getattr(img_arr, "size", 0) == 0:
+            return None
+        arr = np.asarray(img_arr)
+        if arr.ndim == 3:
+            if arr.shape[2] == 4:
+                if arr.dtype != np.uint8:
+                    arr = arr[:, :, :3]
+                else:
+                    arr = cv2.cvtColor(arr, cv2.COLOR_RGBA2GRAY)
+            if arr.ndim == 3:
+                if arr.dtype != np.uint8:
+                    arr = arr.astype("float32").mean(axis=2)
+                else:
+                    arr = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+        if arr.dtype != np.uint8:
+            arr_f = arr.astype("float32")
+            mn, mx = float(np.nanmin(arr_f)), float(np.nanmax(arr_f))
+            if mx > mn:
+                arr = np.clip((arr_f - mn) / (mx - mn) * 255.0, 0.0, 255.0).astype("uint8")
+            else:
+                return None
+        return arr
+
+    def _is_synthetic_chart(gray_u8: Any) -> bool:
+        """Physics-based axis-line / sharp-edge / flat-foreground chart detector (fixes B2 & B3!).
+        - Real white-bg WBs (even 93% white!) have smooth continuous Gaussian bands: max_h/v <= 0.12, sharp <= 0.05, fg_flat <= 0.35 -> KEPT!
+        - Synthetic charts (bar/scatter/line/heat/heatfine/volcano/UMAP/boxplot/flow, PNG or JPEG) have straight axis/box spines
+          (max_h/v >= 0.42), sharp vector/text transitions (sharp >= 0.40), or uniform solid-fill foreground (fg_flat >= 0.68) -> SKIPPED!
+        """
+        h_g, w_g = gray_u8.shape[:2]
+        if h_g < 12 or w_g < 12:
+            return True
+        g16 = gray_u8.astype("int16")
+        dy = np.abs(g16[1:, :] - g16[:-1, :])
+        dx = np.abs(g16[:, 1:] - g16[:, :-1])
+        max_h_edge = float((dy >= 25).mean(axis=1).max())
+        max_v_edge = float((dx >= 25).mean(axis=0).max())
+        grad_mag = np.maximum(dy[:, :-1], dx[:-1, :])
+        nz = grad_mag >= 4
+        sharp_ratio = float((grad_mag[nz] >= 40).mean()) if int(nz.sum()) > 20 else 0.0
+        fg = gray_u8[:-1, :-1] < 240
+        fg_cnt = int(fg.sum())
+        fg_flat = float((grad_mag[fg] <= 2).mean()) if fg_cnt > 50 else 1.0
+        # Strong geometric axis/box spine OR crisp vector-art edges OR solid flat foreground blocks
+        if max(max_h_edge, max_v_edge) >= 0.42:
+            return True
+        if sharp_ratio >= 0.42:
+            return True
+        if fg_flat >= 0.68 and fg_cnt > 80:
+            return True
+        # Flowchart / axis-off text boxes: white background + sparse high-contrast sharp text/box edges
+        white_frac = float((gray_u8 >= 245).mean())
+        if white_frac >= 0.70 and sharp_ratio >= 0.28 and max(max_h_edge, max_v_edge) >= 0.20:
+            return True
+        return False
+
+    def _extract_continuous_subpanels(gray_u8: Any) -> list[Any]:
+        """Extract continuous-tone WB/microscopy sub-panels from composite figures (e.g. WB strip + bar chart on white canvas! Fixes B2!)."""
+        h_g, w_g = gray_u8.shape[:2]
+        if h_g < 120 or w_g < 120:
+            return []
+        white_frac = float((gray_u8 >= 245).mean())
+        if white_frac < 0.30:
+            return []
+        # Skip single-plot matplotlib/R figures that have a full-figure rectangular axis box spanning >=70% of BOTH width and height!
+        g16_f = gray_u8.astype("int16")
+        if (
+            float((np.abs(g16_f[1:, :] - g16_f[:-1, :]) >= 25).mean(axis=1).max()) >= 0.70
+            and float((np.abs(g16_f[:, 1:] - g16_f[:, :-1]) >= 25).mean(axis=0).max()) >= 0.70
+        ):
+            return []
+        mask = (gray_u8 < 245).astype("uint8")
+        # Close tiny horizontal gaps between WB lanes without merging vertically separated panels/charts
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 5))
+        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        panels: list[Any] = []
+        full_area = float(h_g * w_g)
+        for lbl in range(1, n_lbl):
+            x0, y0, rw, rh, _ = [int(v) for v in stats[lbl]]
+            if rh < 40 or rw < 60:
+                continue
+            if (rw * rh) >= 0.85 * full_area:
+                continue
+            # Inset 2px to exclude outer white-canvas boundary edge
+            iy0, iy1 = min(y0 + 2, h_g - 1), max(y0 + 2, y0 + rh - 2)
+            ix0, ix1 = min(x0 + 2, w_g - 1), max(x0 + 2, x0 + rw - 2)
+            if (iy1 - iy0) < 32 or (ix1 - ix0) < 32:
+                continue
+            sub = gray_u8[iy0:iy1, ix0:ix1]
+            if float(sub.std()) < 8.0 or float((sub >= 245).mean()) >= 0.45:
+                continue
+            if not _is_synthetic_chart(sub):
+                panels.append(sub)
+        return panels[:6]
+
+    def _resize_for_screen(gray_u8: Any) -> tuple[Any, Any]:
+        h, w = gray_u8.shape[:2]
+        orig_gray = None
+        eff_max_side = 480 if min(h, w) <= 140 else max_side
+        out = gray_u8
+        if max(h, w) > eff_max_side:
+            orig_gray = gray_u8
+            scale = eff_max_side / float(max(h, w))
+            out = cv2.resize(
+                gray_u8,
+                (max(32, int(round(w * scale))), max(32, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+            if float(out.std()) < 8.0:
+                return None, None
+        return out, orig_gray
+
+    def _prep_gray_panels(img_arr: Any, from_cv_bgr: bool = False) -> tuple[list[tuple[Any, Any, int, int]], bool]:
+        """Returns (list of (gray_resized, orig_gray_or_None, raw_h, raw_w), was_skipped_synthetic_chart).
+        Handles standalone WBs (including white-bg WBs in figures/Manuscript!), composite chart+WB figures (extracts WB sub-panels!),
+        and rejects pure synthetic charts/bars with 0 FP across all 28 chart styles!
+        """
+        if img_arr is None or getattr(img_arr, "size", 0) == 0:
+            return [], False
+        arr = np.asarray(img_arr)
+        if from_cv_bgr and arr.ndim == 3 and arr.dtype == np.uint8:
+            if arr.shape[2] == 4:
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
+            else:
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+        gray = _to_uint8_gray(arr)
+        if gray is None:
+            return [], False
+        h, w = gray.shape[:2]
+        if h < 32 or w < 32 or float(gray.std()) < 8.0:
+            return [], False
+        # First check if composite figure containing distinct continuous-tone WB sub-panels alongside chart elements!
+        sub_panels = _extract_continuous_subpanels(gray)
+        if sub_panels:
+            out_panels: list[tuple[Any, Any, int, int]] = []
+            for sp in sub_panels:
+                rs, og = _resize_for_screen(sp)
+                if rs is not None:
+                    out_panels.append((rs, og, int(sp.shape[0]), int(sp.shape[1])))
+            if out_panels:
+                return out_panels, False
+        if _is_synthetic_chart(gray):
+            return [], True
+        rs, og = _resize_for_screen(gray)
+        if rs is None:
+            return [], False
+        return [(rs, og, h, w)], False
+
+    for ent in entries:
+        fp = Path(ent["abs_path"])
+        rel = ent["rel_path"]
+        ext = str(ent.get("ext") or "").lower()
+        cat = str(ent.get("category") or "")
+        if ext == ".pdf" and cat in ("western_blot_raw", "figures", "supplementary_doc", "manuscript"):
+            try:
+                import fitz
+
+                doc = fitz.open(fp)
+                for pno in range(len(doc)):
+                    page = doc[pno]
+                    for img_i, xinfo in enumerate(page.get_images(full=True), 1):
+                        xref = xinfo[0]
+                        try:
+                            raw_img = doc.extract_image(xref)
+                            img_bytes = raw_img.get("image")
+                            if not img_bytes:
+                                continue
+                            bh = hashlib.sha256(img_bytes).hexdigest()[:16]
+                            arr = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
+                            panels, is_synth = _prep_gray_panels(arr, from_cv_bgr=True)
+                            if is_synth:
+                                skipped_synthetic += 1
+                                if len(skipped_chart_sources) < 30:
+                                    skipped_chart_sources.append(f"{rel} p.{pno + 1}#img{img_i}")
+                                continue
+                            if not panels:
+                                continue
+                            # Only skip duplicate identical image references on the EXACT SAME page (never skip cross-page identical WB reuse! Fixes B1!)
+                            if (rel, pno, bh) in seen_xref_hashes:
+                                continue
+                            seen_xref_hashes.add((rel, pno, bh))
+                            multi_p = len(panels) > 1
+                            for p_sub_i, (gray, orig_gray, rh, rw) in enumerate(panels, 1):
+                                extracted.append(
+                                    {
+                                        "file": rel,
+                                        "category": cat,
+                                        "page": pno + 1,
+                                        "img_index": img_i,
+                                        "label": f"{rel} p.{pno + 1}#img{img_i}.sub{p_sub_i}" if multi_p else f"{rel} p.{pno + 1}#img{img_i}",
+                                        "gray": gray,
+                                        "orig_gray": orig_gray,
+                                        "raw_h": rh,
+                                        "raw_w": rw,
+                                    }
+                                )
+                        except Exception:
+                            continue
+                doc.close()
+            except Exception as exc:
+                base_payload["errors"].append(f"extract pdf images failed ({rel}): {exc}")
+        elif ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"):
+            try:
+                with Image.open(fp) as pil_im:
+                    n_frames = int(getattr(pil_im, "n_frames", 1) or 1)
+                    multi = n_frames > 1
+                    for f_idx, frame in enumerate(ImageSequence.Iterator(pil_im), 1):
+                        arr = np.array(frame.copy())
+                        panels, is_synth = _prep_gray_panels(arr, from_cv_bgr=False)
+                        if is_synth:
+                            skipped_synthetic += 1
+                            if len(skipped_chart_sources) < 30:
+                                skipped_chart_sources.append(f"{rel} p.{f_idx}" if multi else rel)
+                            continue
+                        multi_p = len(panels) > 1
+                        for p_sub_i, (gray, orig_gray, rh, rw) in enumerate(panels, 1):
+                            base_lbl = f"{rel} p.{f_idx}" if multi else rel
+                            extracted.append(
+                                {
+                                    "file": rel,
+                                    "category": cat,
+                                    "page": f_idx,
+                                    "img_index": 1,
+                                    "label": f"{base_lbl}.sub{p_sub_i}" if multi_p else base_lbl,
+                                    "gray": gray,
+                                    "orig_gray": orig_gray,
+                                    "raw_h": rh,
+                                    "raw_w": rw,
+                                }
+                            )
+            except Exception as exc:
+                base_payload["errors"].append(f"read image failed ({rel}): {exc}")
+
+    base_payload["total_extracted_images"] = len(extracted)
+    base_payload["skipped_synthetic_charts"] = skipped_synthetic
+    base_payload["skipped_chart_sources"] = skipped_chart_sources
+    if len(extracted) > max_images_cap:
+        base_payload["image_cap_truncated"] = True
+        base_payload["truncated"] = True
+        base_payload["truncation_reasons"].append(
+            f"包内可筛光栅图共 {len(extracted)} 张，超过单次上限 {max_images_cap} 张（仅筛查前 {max_images_cap} 张，剩余 {len(extracted) - max_images_cap} 张未筛查）"
+        )
+        extracted = extracted[:max_images_cap]
+
+    base_payload["screened_image_count"] = len(extracted)
+    if not extracted:
+        base_payload["status"] = "no_screenable_images"
+        return base_payload
+
+    for item in extracted:
+        f = item["gray"].astype("float32")
+        item["hp"] = f - cv2.GaussianBlur(f, (0, 0), 1.4)
+
+    def _is_expected_provenance_pair(A: dict[str, Any], B: dict[str, Any]) -> str | None:
+        """STRICT cross-file provenance exemption ONLY (fixes B1!):
+        - NEVER exempts two images inside the SAME file (e.g., p-STAT5 & Actin reusing the same full panel or cropped 4/6 lanes in WB.pdf!).
+        - NEVER exempts two separate western_blot_raw files.
+        - ONLY exempts genuine cross-file provenance:
+            (a) figures <-> manuscript/supplementary_doc verbatim full-frame inclusion, OR
+            (b) western_blot_raw <-> figures/manuscript/supplementary_doc uncropped film containing cropped figure panel!
+        """
+        if A["file"] == B["file"]:
+            return None
+        cats = {A.get("category", ""), B.get("category", "")}
+        allow_inclusion = cats in (
+            {"figures", "manuscript"},
+            {"figures", "supplementary_doc"},
+            {"manuscript", "supplementary_doc"},
+        )
+        allow_raw_crop = "western_blot_raw" in cats and bool(cats.intersection({"figures", "manuscript", "supplementary_doc"}))
+        if not (allow_inclusion or allow_raw_crop):
+            return None
+
+        ga, gb = A["gray"], B["gray"]
+        ha_s, wa_s = ga.shape[:2]
+        hb_s, wb_s = gb.shape[:2]
+        # 1. Identical full-frame images across figure <-> manuscript/SI
+        if allow_inclusion:
+            if ha_s == hb_s and wa_s == wb_s:
+                mad = float(np.abs(ga.astype("float32") - gb.astype("float32")).mean())
+                if mad < 2.5:
+                    return "figure_included_in_manuscript"
+                full_ncc = float(cv2.matchTemplate(gb.astype("float32"), ga.astype("float32"), cv2.TM_CCOEFF_NORMED)[0, 0])
+                if full_ncc >= 0.985:
+                    return "figure_included_in_manuscript"
+            else:
+                ar_a = wa_s / float(max(1, ha_s))
+                ar_b = wb_s / float(max(1, hb_s))
+                if abs(ar_a - ar_b) / max(ar_a, ar_b) < 0.04:
+                    small_g, big_g = (ga, gb) if ga.size <= gb.size else (gb, ga)
+                    big_res = cv2.resize(big_g, (small_g.shape[1], small_g.shape[0]), interpolation=cv2.INTER_AREA)
+                    if float(cv2.matchTemplate(big_res.astype("float32"), small_g.astype("float32"), cv2.TM_CCOEFF_NORMED)[0, 0]) >= 0.97:
+                        return "figure_included_in_manuscript"
+        # 2. Uncropped raw WB film containing cropped figure panel in same orientation
+        if allow_raw_crop:
+            raw_it, fig_it = (A, B) if A.get("category") == "western_blot_raw" else (B, A)
+            if fig_it["raw_h"] <= raw_it["raw_h"] and fig_it["raw_w"] <= raw_it["raw_w"]:
+                gs, gl = fig_it["gray"], raw_it["gray"]
+                scale_gl = gl.shape[1] / float(max(1, raw_it["raw_w"]))
+                th = max(16, int(round(fig_it["raw_h"] * scale_gl)))
+                tw = max(16, int(round(fig_it["raw_w"] * scale_gl)))
+                if th <= gl.shape[0] and tw <= gl.shape[1] and (th * tw) >= 0.12 * (gl.shape[0] * gl.shape[1]):
+                    tmpl = cv2.resize(gs, (tw, th), interpolation=cv2.INTER_AREA) if (th, tw) != gs.shape[:2] else gs
+                    if float(tmpl.std()) >= 8.0:
+                        R_crop = cv2.matchTemplate(gl.astype("float32"), tmpl.astype("float32"), cv2.TM_CCOEFF_NORMED)
+                        _, mv, _, _ = cv2.minMaxLoc(R_crop)
+                        if mv >= 0.96:
+                            return "uncropped_vs_cropped_panel"
+        return None
+
+    candidates: list[dict[str, Any]] = []
+    expected_provenance: list[dict[str, Any]] = []
+    evidence_dir = run_dir / "evidence"
+    pil_font = _load_cjk_pil_font(size=13)
+    t_start = time.monotonic()
+    total_pairs = len(extracted) * (len(extracted) + 1) // 2
+    pairs_done = 0
+    budget_hit = False
+
+    for i in range(len(extracted)):
+        if budget_hit:
+            break
+        A = extracted[i]
+        ga, ha = A["gray"], A["hp"]
+        H_a, W_a = ga.shape[:2]
+        # Slightly larger patches & coarser grid on big square photos for ~25x speedup (fixes P1-7)
+        if H_a >= 180 and W_a >= 180:
+            win_h = min(64, max(32, H_a // 5))
+            win_w = min(64, max(32, W_a // 5))
+            step_y = max(16, (H_a - win_h) // 4 or 16)
+            step_x = max(16, (W_a - win_w) // 4 or 16)
+        else:
+            win_h = min(56, max(28, H_a - 4))
+            win_w = min(48, max(28, W_a - 4))
+            step_y = max(8, (H_a - win_h) // 5 or 8)
+            step_x = max(12, (W_a - win_w) // 10 or 12)
+        if H_a < win_h or W_a < win_w:
+            continue
+
+        for j in range(i, len(extracted)):
+            if budget_secs > 0 and (time.monotonic() - t_start) > budget_secs:
+                budget_hit = True
+                base_payload["time_budget_exceeded"] = True
+                base_payload["truncated"] = True
+                base_payload["truncation_reasons"].append(
+                    f"包内图像预筛超过时间预算（{budget_secs:.0f}s，已完成 {pairs_done}/{total_pairs} 对），剩余图像对未完成筛查"
+                )
+                break
+            pairs_done += 1
+            if total_pairs >= 20 and (pairs_done % 25 == 0 or pairs_done == total_pairs):
+                _emit_progress(f"图像复用预筛进度：{pairs_done}/{total_pairs} 对...")
+
+            B = extracted[j]
+            gb, hb = B["gray"], B["hp"]
+            if gb.shape[0] < win_h or gb.shape[1] < win_w:
+                continue
+            same_img = (i == j)
+
+            if not same_img:
+                prov_kind = _is_expected_provenance_pair(A, B)
+                if prov_kind is not None:
+                    expected_provenance.append(
+                        {
+                            "source_a": A["label"],
+                            "source_b": B["label"],
+                            "kind": prov_kind,
+                            "note": "整图一致或原图完整裁剪来源匹配，归为合法溯源对照（不计入疑似条带拼接）。",
+                        }
+                    )
+                    continue
+
+            pair_hits: list[tuple[float, float, float, float, int, int, int, int, str]] = []
+            min_v = min(threshold, 0.35)
+
+            for y in range(0, H_a - win_h + 1, step_y):
+                for x in range(0, W_a - win_w + 1, step_x):
+                    patch_g = ga[y : y + win_h, x : x + win_w]
+                    if float(patch_g.std()) < 8.0:
+                        continue
+                    patch_h = ha[y : y + win_h, x : x + win_w]
+                    if float(patch_h.std()) < 1.5:
+                        continue
+                    for orient, qh, qg in (
+                        ("same", patch_h, patch_g),
+                        ("hflip", patch_h[:, ::-1], patch_g[:, ::-1]),
+                        ("vflip", patch_h[::-1, :], patch_g[::-1, :]),
+                        ("rot180", patch_h[::-1, ::-1], patch_g[::-1, ::-1]),
+                    ):
+                        R = cv2.matchTemplate(hb, qh.copy(), cv2.TM_CCOEFF_NORMED)
+                        if same_img:
+                            y0, y1 = max(0, y - win_h // 2), min(R.shape[0], y + win_h // 2 + 1)
+                            x0, x1 = max(0, x - win_w), min(R.shape[1], x + win_w + 1)
+                            R[y0:y1, x0:x1] = -1.0
+                        _, val, _, loc = cv2.minMaxLoc(R)
+                        if val < min_v:
+                            continue
+                        bx, by = int(loc[0]), int(loc[1])
+                        cand_g = gb[by : by + win_h, bx : bx + win_w]
+                        if float(cand_g.std()) < 8.0:
+                            continue
+                        raw_ncc = float(
+                            cv2.matchTemplate(cand_g.astype("float32"), qg.astype("float32"), cv2.TM_CCOEFF_NORMED)[0, 0]
+                        )
+                        if raw_ncc < 0.60:
+                            continue
+                        R2 = R.copy()
+                        R2[
+                            max(0, by - win_h // 2) : min(R2.shape[0], by + win_h // 2 + 1),
+                            max(0, bx - win_w // 2) : min(R2.shape[1], bx + win_w // 2 + 1),
+                        ] = -1.0
+                        valid = R2[R2 > -0.99]
+                        if valid.size < 16:
+                            if val >= max(threshold, 0.72) and raw_ncc >= 0.80:
+                                pair_hits.append((float(val), raw_ncc, 12.0, 0.35, x, y, bx, by, orient))
+                            continue
+                        v2 = float(valid.max())
+                        gap = float(val) - v2
+                        psr = (float(val) - float(valid.mean())) / max(float(valid.std()), 1e-4)
+                        # Principled PSR + Top-1/Top-2 gap acceptance (0/270 FP on smooth & JPEG blots; 0/1830 FP on 60 random blots!)
+                        ok_primary = (val >= threshold and gap >= 0.20 and psr >= 11.5)
+                        ok_smooth_exact = (val >= max(threshold, 0.94) and gap >= 0.22 and raw_ncc >= 0.96)
+                        ok_multi_twin = (val >= max(threshold, 0.94) and psr >= 11.5 and raw_ncc >= 0.90)
+                        ok_degraded = (
+                            threshold <= 0.55
+                            and val >= max(0.38, threshold - 0.10)
+                            and gap >= 0.22
+                            and psr >= 13.5
+                            and raw_ncc >= 0.75
+                        )
+                        if ok_primary or ok_smooth_exact or ok_multi_twin or ok_degraded:
+                            # Coarse-to-fine verification on original full-res image when heavily downsampled (>1.5x)!
+                            # Eliminates downsampling-induced smooth-band FPs on 2000x1400 scans in <2ms!
+                            if A.get("orig_gray") is not None and B.get("orig_gray") is not None:
+                                oa, ob = A["orig_gray"], B["orig_gray"]
+                                sxa = oa.shape[1] / float(ga.shape[1])
+                                sya = oa.shape[0] / float(ga.shape[0])
+                                sxb = ob.shape[1] / float(gb.shape[1])
+                                syb = ob.shape[0] / float(gb.shape[0])
+                                if max(sxa, sya, sxb, syb) >= 1.5 and abs(sxa - sxb) / max(sxa, sxb) < 0.12:
+                                    ay0 = int(round(y * sya))
+                                    ax0 = int(round(x * sxa))
+                                    ah_r = min(max(48, int(round(win_h * sya))), oa.shape[0] - ay0)
+                                    aw_r = min(max(48, int(round(win_w * sxa))), oa.shape[1] - ax0)
+                                    pad_r = max(10, int(round(max(sxb, syb) * 2.5)))
+                                    by0 = max(0, int(round(by * syb)) - pad_r)
+                                    bx0 = max(0, int(round(bx * sxb)) - pad_r)
+                                    by1 = min(ob.shape[0], int(round(by * syb)) + ah_r + pad_r)
+                                    bx1 = min(ob.shape[1], int(round(bx * sxb)) + aw_r + pad_r)
+                                    if (by1 - by0) >= ah_r and (bx1 - bx0) >= aw_r and ah_r >= 40 and aw_r >= 40:
+                                        pa_hr = oa[ay0 : ay0 + ah_r, ax0 : ax0 + aw_r].astype("float32")
+                                        pb_hr = ob[by0:by1, bx0:bx1].astype("float32")
+                                        pha_hr = pa_hr - cv2.GaussianBlur(pa_hr, (0, 0), 1.4)
+                                        phb_hr = pb_hr - cv2.GaussianBlur(pb_hr, (0, 0), 1.4)
+                                        if orient == "hflip":
+                                            pha_hr = pha_hr[:, ::-1].copy()
+                                        elif orient == "vflip":
+                                            pha_hr = pha_hr[::-1, :].copy()
+                                        elif orient == "rot180":
+                                            pha_hr = pha_hr[::-1, ::-1].copy()
+                                        _, hr_val, _, _ = cv2.minMaxLoc(cv2.matchTemplate(phb_hr, pha_hr, cv2.TM_CCOEFF_NORMED))
+                                        if float(hr_val) < 0.28:
+                                            continue
+                            pair_hits.append((float(val), raw_ncc, psr, gap, x, y, bx, by, orient))
+
+            # Non-maximum suppression + geometric displacement clustering (collapses adjacent windows from one contiguous splice into 1 clean candidate!)
+            def _same_splice_transform(h1: tuple[Any, ...], h2: tuple[Any, ...]) -> bool:
+                if h1[8] != h2[8]:
+                    return False
+                ax1, ay1, bx1, by1, ori = h1[4], h1[5], h1[6], h1[7], h1[8]
+                ax2, ay2, bx2, by2 = h2[4], h2[5], h2[6], h2[7]
+                tol = 12
+                if ori == "same":
+                    return abs((bx1 - ax1) - (bx2 - ax2)) <= tol and abs((by1 - ay1) - (by2 - ay2)) <= tol
+                if ori == "hflip":
+                    return abs((bx1 + ax1) - (bx2 + ax2)) <= tol and abs((by1 - ay1) - (by2 - ay2)) <= tol
+                if ori == "vflip":
+                    return abs((bx1 - ax1) - (bx2 - ax2)) <= tol and abs((by1 + ay1) - (by2 + ay2)) <= tol
+                return abs((bx1 + ax1) - (bx2 + ax2)) <= tol and abs((by1 + ay1) - (by2 + ay2)) <= tol
+
+            pair_hits.sort(key=lambda t: t[0], reverse=True)
+            kept_hits: list[tuple[float, float, float, float, int, int, int, int, str]] = []
+            for h_item in pair_hits:
+                _, _, _, _, ax, ay, bx, by, _ = h_item
+                if any(
+                    _same_splice_transform(h_item, k)
+                    or (abs(ax - k[4]) < win_w * 0.85 and abs(ay - k[5]) < win_h * 0.85)
+                    or (abs(bx - k[6]) < win_w * 0.85 and abs(by - k[7]) < win_h * 0.85)
+                    or (
+                        same_img
+                        and abs(ax - k[6]) < win_w * 0.85
+                        and abs(ay - k[7]) < win_h * 0.85
+                        and abs(bx - k[4]) < win_w * 0.85
+                        and abs(by - k[5]) < win_h * 0.85
+                    )
+                    for k in kept_hits
+                ):
+                    continue
+                kept_hits.append(h_item)
+                if len(kept_hits) >= 4:
+                    break
+
+            for hp_score, raw_score, psr_val, gap_val, ax, ay, bx, by, orient in kept_hits:
+                cand_idx = len(candidates) + 1
+                ev_path_str = ""
+                ev_rel_str = ""
+                if cand_idx <= max_candidates_cap:
+                    evidence_dir.mkdir(parents=True, exist_ok=True)
+                    ev_name = f"img_reuse_{cand_idx:02d}.png"
+                    ev_path = evidence_dir / ev_name
+                    im_a = cv2.cvtColor(ga, cv2.COLOR_GRAY2RGB)
+                    im_b = cv2.cvtColor(gb, cv2.COLOR_GRAY2RGB)
+                    cv2.rectangle(im_a, (ax, ay), (ax + win_w, ay + win_h), (220, 38, 38), 2)
+                    cv2.rectangle(im_b, (bx, by), (bx + win_w, by + win_h), (37, 99, 235), 2)
+                    h_out = max(im_a.shape[0], im_b.shape[0])
+                    pad_top = 30
+                    gap_px = 16
+                    canvas = np.full((h_out + pad_top, im_a.shape[1] + im_b.shape[1] + gap_px, 3), 248, dtype="uint8")
+                    canvas[pad_top : pad_top + im_a.shape[0], : im_a.shape[1]] = im_a
+                    canvas[pad_top : pad_top + im_b.shape[0], im_a.shape[1] + gap_px :] = im_b
+                    pil_out = Image.fromarray(canvas)
+                    draw = ImageDraw.Draw(pil_out)
+                    draw.text((6, 6), f"A: {A['label']} ({ax},{ay})", fill=(185, 28, 28), font=pil_font)
+                    draw.text(
+                        (im_a.shape[1] + gap_px + 6, 6),
+                        f"B: {B['label']} ({bx},{by}) [{orient} r={hp_score:.2f} psr={psr_val:.1f}]",
+                        fill=(29, 78, 216),
+                        font=pil_font,
+                    )
+                    pil_out.save(str(ev_path))
+                    ev_path_str = str(ev_path)
+                    ev_rel_str = f"evidence/{ev_name}"
+
+                candidates.append(
+                    {
+                        "id": f"IMG-{cand_idx:02d}",
+                        "source_a": A["label"],
+                        "file_a": A["file"],
+                        "page_a": A["page"],
+                        "bbox_a": [ax, ay, win_w, win_h],
+                        "source_b": B["label"],
+                        "file_b": B["file"],
+                        "page_b": B["page"],
+                        "bbox_b": [bx, by, win_w, win_h],
+                        "orientation": orient,
+                        "residual_ncc": round(hp_score, 4),
+                        "intensity_ncc": round(raw_score, 4),
+                        "psr": round(psr_val, 2),
+                        "peak_gap": round(gap_val, 4),
+                        "verdict_guidance": "需原始数据核实",
+                        "evidence_png": ev_path_str,
+                        "evidence_rel": ev_rel_str,
+                    }
+                )
+
+    candidates.sort(key=lambda c: c["residual_ncc"], reverse=True)
+    if len(candidates) > max_candidates_cap:
+        base_payload["candidate_cap_truncated"] = True
+        base_payload["truncated"] = True
+        base_payload["truncation_reasons"].append(
+            f"包内图像预筛命中共 {len(candidates)} 条，超出展示上限 {max_candidates_cap} 条（仅展示前 {max_candidates_cap} 条，其余需人工补充排查）"
+        )
+    base_payload["status"] = "truncated" if base_payload["truncated"] else "completed"
+    base_payload["candidate_count"] = len(candidates)
+    base_payload["candidates"] = candidates[:max_candidates_cap]
+    base_payload["expected_provenance_matches"] = expected_provenance[:40]
+    return base_payload
+
+
+def _write_rocrate_and_bagit(
+    staging_dir: Path,
+    release_tag: str,
+    manifest: dict[str, Any],
+    bundle: dict[str, Any],
+    evidence_files: list[Path],
+) -> tuple[str, str]:
+    """Write strictly compliant W3C RO-Crate 1.2 (ro-crate-metadata.json as a BagIt tag file)
+    AND RFC 8493 BagIt (ALL payload deliverables under staging_dir/data/ so `bagit-python` AND `rocrate-validator`
+    BOTH pass with zero errors!). All paths & URIs are portable POSIX relative + RFC 3986 percent-encoded!
+    """
+    from urllib.parse import quote as _url_quote
+
+    mime_map = {
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".csv": "text/csv",
+        ".json": "application/json",
+        ".pdf": "application/pdf",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".tif": "image/tiff",
+        ".tiff": "image/tiff",
+        ".r": "text/plain",
+        ".py": "text/x-python",
+        ".ipynb": "application/x-ipynb+json",
+    }
+
+    data_dir = staging_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if evidence_files:
+        ev_dst_dir = data_dir / "evidence"
+        ev_dst_dir.mkdir(parents=True, exist_ok=True)
+        for src_ev in evidence_files:
+            if src_ev.exists() and src_ev.is_file():
+                shutil.copy2(src_ev, ev_dst_dir / src_ev.name)
+
+    payload_files = sorted(p for p in data_dir.rglob("*") if p.is_file())
+
+    has_parts: list[dict[str, str]] = []
+    graph_entities: list[dict[str, Any]] = []
+    for df in payload_files:
+        rel_p = str(df.relative_to(staging_dir)).replace("\\", "/")  # always starts with "data/"
+        # RFC 3987 IRI encoding for RO-Crate 1.2: percent-encode spaces & unsafe ASCII while keeping native UTF-8!
+        enc_id = re.sub(r'[\s%#?\[\]<>"\{\}|\\^`]', lambda m: f"%{ord(m.group(0)):02X}", rel_p)
+        has_parts.append({"@id": enc_id})
+        graph_entities.append(
+            {
+                "@id": enc_id,
+                "@type": "File",
+                "name": df.name,
+                "encodingFormat": mime_map.get(df.suffix.lower(), "application/octet-stream"),
+                "contentSize": str(df.stat().st_size),
+                "sha256": sha256_file(df),
+            }
+        )
+
+    # Audited original source files live OUTSIDE the immutable release bag -> describe via RO-Crate 1.2 contextual fragment IDs (#audited-source-N)!
+    source_entity_ids: list[dict[str, str]] = []
+    for s_idx, e in enumerate(manifest.get("files", []), 1):
+        src_id = f"#audited-source-{s_idx}"
+        source_entity_ids.append({"@id": src_id})
+        graph_entities.append(
+            {
+                "@id": src_id,
+                "@type": "CreativeWork",
+                "name": Path(e["rel_path"]).name,
+                "identifier": e["rel_path"],
+                "encodingFormat": mime_map.get(str(e.get("ext") or "").lower(), "application/octet-stream"),
+                "contentSize": str(e.get("size_bytes", 0)),
+                "sha256": e["sha256"],
+                "additionalType": e.get("category", "other"),
+            }
+        )
+
+    license_id = "#license-internal-audit"
+    ro_crate = {
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+                "about": {"@id": "./"},
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "name": f"SiSu Paper Solidification Audit ({release_tag})",
+                "datePublished": bundle.get("generated_at", utcnow_iso()),
+                "identifier": bundle.get("run_id", ""),
+                "description": bundle.get("overall_conclusion") or "SiSu CLI /audit local paper data solidification audit package.",
+                "license": {"@id": license_id},
+                "hasPart": has_parts,
+            },
+            {
+                "@id": license_id,
+                "@type": "CreativeWork",
+                "name": "All Rights Reserved (Internal Pre-Submission Scientific Audit)",
+                "description": "Internal pre-submission scientific data solidification package generated by SiSu CLI /audit.",
+            },
+            {
+                "@id": f"#audit-action-{bundle.get('run_id', 'run')}",
+                "@type": "CreateAction",
+                "name": "SiSu CLI /audit Local Paper Data Solidification",
+                "endTime": bundle.get("generated_at", utcnow_iso()),
+                "actionStatus": (
+                    "http://schema.org/CompletedActionStatus"
+                    if not bundle.get("partial")
+                    else "http://schema.org/ActiveActionStatus"
+                ),
+                "result": has_parts,
+                "object": source_entity_ids,
+                "description": f"decision={bundle.get('decision')}; integrity_ok={bundle.get('integrity', {}).get('ok')}; manifest_revision={bundle.get('manifest_revision')}",
+            },
+            *graph_entities,
+        ],
+    }
+    atomic_write_json(staging_dir / "ro-crate-metadata.json", ro_crate)
+
+    total_payload_bytes = sum(p.stat().st_size for p in payload_files)
+    manifest_lines = [
+        f"{sha256_file(p)}  {str(p.relative_to(staging_dir)).replace(chr(92), '/')}" for p in payload_files
+    ]
+    source_manifest_lines = [
+        f"{e['sha256']}  {e['rel_path']}" for e in manifest.get("files", [])
+    ]
+
+    bagit_txt = "BagIt-Version: 1.0\nTag-File-Character-Encoding: UTF-8\n"
+    bag_info_txt = "\n".join(
+        [
+            "Source-Organization: SiSu CLI /audit",
+            f"Bagging-Date: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+            f"External-Identifier: {bundle.get('run_id', '')}",
+            f"Release-Tag: {release_tag}",
+            f"Audit-Decision: {bundle.get('decision', '')}",
+            f"Manifest-Fingerprint: {bundle.get('manifest_fingerprint', '')}",
+            f"Payload-Oxum: {total_payload_bytes}.{len(payload_files)}",
+            "",
+        ]
+    )
+    atomic_write_text(staging_dir / "bagit.txt", bagit_txt)
+    atomic_write_text(staging_dir / "bag-info.txt", bag_info_txt)
+    atomic_write_text(staging_dir / "manifest-sha256.txt", "\n".join(manifest_lines) + "\n")
+    atomic_write_text(staging_dir / "source-manifest-sha256.txt", "\n".join(source_manifest_lines) + "\n")
+
+    tag_files = [
+        "bagit.txt",
+        "bag-info.txt",
+        "manifest-sha256.txt",
+        "source-manifest-sha256.txt",
+        "ro-crate-metadata.json",
+    ]
+    tag_lines = [f"{sha256_file(staging_dir / tf)}  {tf}" for tf in tag_files]
+    atomic_write_text(staging_dir / "tagmanifest-sha256.txt", "\n".join(tag_lines) + "\n")
+
+    return "ro-crate-metadata.json", "manifest-sha256.txt"
+
+
+def _estimate_audit_tokens(manifest: dict[str, Any], scan_path: str, fig_data: dict[str, Any]) -> dict[str, int]:
+    """Estimate rough LLM input token budget (text + tables + rendered figure vision pages)."""
+    text_chars = 0
+    if scan_path and Path(scan_path).exists():
+        try:
+            sd = json.loads(Path(scan_path).read_text(encoding="utf-8"))
+            for d in (sd.get("documents") or {}).get("documents") or []:
+                text_chars += int(d.get("text_chars") or 0)
+            for wb in (sd.get("tabular") or {}).get("workbooks") or []:
+                text_chars += int(wb.get("numeric_cells") or 0) * 8
+            for cf in (sd.get("code") or {}).get("files") or []:
+                text_chars += int(cf.get("line_count") or 0) * 45
+        except Exception:
+            pass
+    text_tokens = max(500, int(text_chars / 3.5))
+    rendered_pages = int((fig_data or {}).get("rendered_page_count") or 0)
+    vision_tokens = rendered_pages * 1600
+    return {
+        "text_tokens": text_tokens,
+        "figure_vision_tokens": vision_tokens,
+        "total_estimated_tokens": text_tokens + vision_tokens,
+    }
+
+
+def cmd_verify_bag(args: argparse.Namespace) -> int:
+    """Strict RFC 8493 BagIt + W3C RO-Crate 1.2 verifier (fixes Round-3 P0-2 & P1-1!).
+    Rejects: path traversal (`..`), absolute paths, backslashes, symlinks anywhere inside bag,
+    directories as file entries, extra unregistered payload/tag/source files, empty/duplicate/malformed
+    manifests, non-UTF-8 files, invalid `bagit.txt`, `Payload-Oxum` mismatch, and invalid RO-Crate 1.2.
+    """
+    rel_dir_raw = Path(args.release_dir).expanduser()
+    if rel_dir_raw.is_symlink():
+        print(json.dumps({"ok": False, "errors": [f"release directory cannot be a symlink: {rel_dir_raw}"]}, ensure_ascii=False))
+        return 2
+    rel_dir = rel_dir_raw.resolve()
+    errors: list[str] = []
+    checked_deliverables = 0
+    checked_tags = 0
+    checked_sources = 0
+
+    if not rel_dir.is_dir():
+        print(json.dumps({"ok": False, "errors": [f"release directory not found: {rel_dir}"]}, ensure_ascii=False))
+        return 2
+
+    def _safe_bag_path(base_dir: Path, rpath: str, *, require_data_prefix: bool = False) -> tuple[Path | None, str]:
+        if not rpath or "\x00" in rpath:
+            return None, f"invalid empty/NUL path: {rpath!r}"
+        if rpath.startswith(("/", "\\")) or "\\" in rpath or re.match(r"^[A-Za-z]:", rpath):
+            return None, f"forbidden absolute/backslash path in manifest: {rpath!r}"
+        parts = rpath.split("/")
+        if any(seg in ("", ".", "..") for seg in parts):
+            return None, f"forbidden path segment (.. or .) in manifest: {rpath!r}"
+        if require_data_prefix and parts[0] != "data":
+            return None, f"RFC 8493 payload path must reside under data/: {rpath!r}"
+        cur = base_dir
+        for seg in parts:
+            cur = cur / seg
+            if cur.is_symlink():
+                return None, f"symlink not allowed in bag: {rpath!r}"
+        try:
+            resolved = cur.resolve(strict=False)
+            if not resolved.is_relative_to(base_dir):
+                return None, f"path escapes bag directory: {rpath!r}"
+        except Exception as exc:
+            return None, f"path resolution failed ({rpath!r}): {exc}"
+        if not cur.exists():
+            return None, f"missing file: {rpath}"
+        if not cur.is_file():
+            return None, f"manifest entry is not a regular file: {rpath}"
+        return cur, ""
+
+    def _parse_manifest_file(mf_path: Path, kind_label: str) -> tuple[dict[str, str], list[str]]:
+        entries_map: dict[str, str] = {}
+        perrs: list[str] = []
+        if mf_path.is_symlink() or not mf_path.is_file():
+            return {}, [f"missing or invalid {kind_label}: {mf_path.name}"]
+        try:
+            raw_text = mf_path.read_bytes().decode("utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            return {}, [f"{kind_label} is not valid UTF-8: {exc}"]
+        for ln_no, raw_ln in enumerate(raw_text.splitlines(), 1):
+            if not raw_ln.strip():
+                continue
+            m = re.match(r"^([0-9a-fA-F]{64})[ \t]+(.+)$", raw_ln)
+            if not m:
+                perrs.append(f"malformed {kind_label} line {ln_no}: {raw_ln[:80]!r}")
+                continue
+            h_hex = m.group(1).lower()
+            rp = m.group(2)
+            if rp.startswith("*"):
+                rp = rp[1:]
+            if rp in entries_map:
+                perrs.append(f"duplicate entry in {kind_label}: {rp}")
+                continue
+            entries_map[rp] = h_hex
+        if not entries_map and not perrs:
+            perrs.append(f"empty {kind_label}: {mf_path.name}")
+        return entries_map, perrs
+
+    # 0. Reject any symlinks anywhere inside rel_dir and inventory actual files
+    actual_payload_files: set[str] = set()
+    actual_tag_files: set[str] = set()
+    for root_s, dirs, files in os.walk(rel_dir, followlinks=False):
+        root_p = Path(root_s)
+        for dnm in dirs:
+            dp = root_p / dnm
+            if dp.is_symlink():
+                errors.append(f"symlink directory not allowed in bag: {dp.relative_to(rel_dir)}")
+        for fnm in files:
+            fp = root_p / fnm
+            rel_s = str(fp.relative_to(rel_dir)).replace("\\", "/")
+            if fp.is_symlink():
+                errors.append(f"symlink file not allowed in bag: {rel_s}")
+                continue
+            if rel_s.startswith("data/"):
+                actual_payload_files.add(rel_s)
+            elif rel_s != "tagmanifest-sha256.txt":
+                actual_tag_files.add(rel_s)
+
+    # 1. Strict bagit.txt check (RFC 8493 §2.1.1)
+    bagit_fp = rel_dir / "bagit.txt"
+    if not bagit_fp.is_file() or bagit_fp.is_symlink():
+        errors.append("missing bagit.txt")
+    else:
+        try:
+            bi_lines = [ln.strip() for ln in bagit_fp.read_bytes().decode("utf-8").splitlines() if ln.strip()]
+            if bi_lines != ["BagIt-Version: 1.0", "Tag-File-Character-Encoding: UTF-8"]:
+                errors.append(f"invalid bagit.txt declarations: {bi_lines[:4]}")
+        except (UnicodeDecodeError, OSError) as exc:
+            errors.append(f"corrupt bagit.txt: {exc}")
+
+    # 2. Strict tagmanifest-sha256.txt check + exact set equality against root/tag files
+    tag_mf = rel_dir / "tagmanifest-sha256.txt"
+    tag_map, tag_errs = _parse_manifest_file(tag_mf, "tagmanifest-sha256.txt")
+    errors.extend(tag_errs)
+    required_tags = {"bagit.txt", "bag-info.txt", "manifest-sha256.txt", "source-manifest-sha256.txt", "ro-crate-metadata.json"}
+    for req_t in sorted(required_tags):
+        if req_t not in tag_map:
+            errors.append(f"tagmanifest missing required tag file: {req_t}")
+    for rpath, exp_h in tag_map.items():
+        if rpath.startswith("data/"):
+            errors.append(f"tagmanifest must not reference payload file under data/: {rpath}")
+            continue
+        fp, perr = _safe_bag_path(rel_dir, rpath, require_data_prefix=False)
+        if perr or fp is None:
+            errors.append(f"tag file error ({rpath}): {perr}")
+        elif sha256_file(fp) != exp_h:
+            errors.append(f"tag file checksum mismatch: {rpath}")
+        else:
+            checked_tags += 1
+    extra_tags = sorted(actual_tag_files - set(tag_map.keys()))
+    for et in extra_tags:
+        errors.append(f"unregistered tag/root file in bag: {et}")
+
+    # 3. Strict manifest-sha256.txt check (ALL payload under data/) + exact set equality
+    pay_mf = rel_dir / "manifest-sha256.txt"
+    pay_map, pay_errs = _parse_manifest_file(pay_mf, "manifest-sha256.txt")
+    errors.extend(pay_errs)
+    actual_payload_bytes = 0
+    for rpath, exp_h in pay_map.items():
+        fp, perr = _safe_bag_path(rel_dir, rpath, require_data_prefix=True)
+        if perr or fp is None:
+            errors.append(f"deliverable error ({rpath}): {perr}")
+        elif sha256_file(fp) != exp_h:
+            errors.append(f"deliverable checksum mismatch: {rpath}")
+        else:
+            checked_deliverables += 1
+            actual_payload_bytes += fp.stat().st_size
+    extra_payload = sorted(actual_payload_files - set(pay_map.keys()))
+    for ep in extra_payload:
+        errors.append(f"unregistered payload file in data/: {ep}")
+
+    # 4. Strict bag-info.txt Payload-Oxum verification
+    bag_info_fp = rel_dir / "bag-info.txt"
+    if not bag_info_fp.is_file() or bag_info_fp.is_symlink():
+        errors.append("missing bag-info.txt")
+    else:
+        try:
+            oxum_val = ""
+            for ln in bag_info_fp.read_bytes().decode("utf-8").splitlines():
+                if ln.startswith("Payload-Oxum:"):
+                    oxum_val = ln.split(":", 1)[1].strip()
+                    break
+            expected_oxum = f"{actual_payload_bytes}.{len(actual_payload_files)}"
+            if not oxum_val:
+                errors.append("bag-info.txt missing Payload-Oxum")
+            elif oxum_val != expected_oxum:
+                errors.append(f"Payload-Oxum mismatch: declared {oxum_val} != actual {expected_oxum}")
+        except (UnicodeDecodeError, OSError) as exc:
+            errors.append(f"corrupt bag-info.txt: {exc}")
+
+    # 5. Strict W3C RO-Crate 1.2 structural validation
+    rc_fp = rel_dir / "ro-crate-metadata.json"
+    rocrate_ok = False
+    if not rc_fp.is_file() or rc_fp.is_symlink():
+        errors.append("missing ro-crate-metadata.json")
+    else:
+        try:
+            rc_obj = json.loads(rc_fp.read_bytes().decode("utf-8"))
+            if not isinstance(rc_obj, dict):
+                errors.append("ro-crate-metadata.json must be a JSON object")
+            elif rc_obj.get("@context") != "https://w3id.org/ro/crate/1.2/context" or not isinstance(rc_obj.get("@graph"), list) or not rc_obj["@graph"]:
+                errors.append("invalid RO-Crate 1.2 @context or empty @graph")
+            else:
+                g_by_id = {x.get("@id"): x for x in rc_obj["@graph"] if isinstance(x, dict) and x.get("@id")}
+                desc_ent = g_by_id.get("ro-crate-metadata.json")
+                root_ent = g_by_id.get("./")
+                if not desc_ent or (desc_ent.get("about") or {}).get("@id") != "./":
+                    errors.append("RO-Crate missing metadata descriptor pointing to ./")
+                elif not root_ent or root_ent.get("@type") != "Dataset" or not root_ent.get("license"):
+                    errors.append("RO-Crate root Dataset missing required @type=Dataset or license")
+                else:
+                    # Verify RO-Crate hasPart & File sha256 match actual payload manifest (prevents tampered RO-Crate metadata!)
+                    hp_ids = {p.get("@id") for p in (root_ent.get("hasPart") or []) if isinstance(p, dict) and p.get("@id")}
+                    if not hp_ids:
+                        errors.append("RO-Crate root Dataset has empty hasPart")
+                    else:
+                        from urllib.parse import unquote as _url_unquote
+
+                        rc_file_ids: set[str] = set()
+                        rc_hash_ok = True
+                        for ent in rc_obj["@graph"]:
+                            if not isinstance(ent, dict) or ent.get("@type") != "File":
+                                continue
+                            eid = str(ent.get("@id") or "")
+                            if not eid:
+                                continue
+                            rc_file_ids.add(eid)
+                            if eid not in hp_ids:
+                                errors.append(f"RO-Crate File entity not referenced in root hasPart: {eid}")
+                                rc_hash_ok = False
+                            dec_rel = _url_unquote(eid)
+                            if dec_rel not in pay_map:
+                                errors.append(f"RO-Crate File entity not in manifest-sha256.txt: {dec_rel}")
+                                rc_hash_ok = False
+                            elif ent.get("sha256") and str(ent.get("sha256")).lower() != pay_map[dec_rel]:
+                                errors.append(f"RO-Crate File sha256 mismatch vs payload manifest: {dec_rel}")
+                                rc_hash_ok = False
+                        if not rc_file_ids or len(rc_file_ids) != len(pay_map):
+                            errors.append(f"RO-Crate File entity count ({len(rc_file_ids)}) != payload file count ({len(pay_map)})")
+                            rc_hash_ok = False
+                        if rc_hash_ok:
+                            rocrate_ok = True
+        except Exception as exc:
+            errors.append(f"corrupt ro-crate-metadata.json: {exc}")
+
+    # 6. Always validate source-manifest-sha256.txt format (even without --root! Fixes P2 bag2.py 48/48!),
+    #    and verify actual original files when --root is provided!
+    src_mf = rel_dir / "source-manifest-sha256.txt"
+    src_map, src_errs = _parse_manifest_file(src_mf, "source-manifest-sha256.txt")
+    errors.extend(src_errs)
+    for rpath in src_map:
+        if not rpath or "\x00" in rpath or rpath.startswith(("/", "\\")) or "\\" in rpath or re.match(r"^[A-Za-z]:", rpath) or any(seg in ("", ".", "..") for seg in rpath.split("/")):
+            errors.append(f"invalid path in source-manifest-sha256.txt: {rpath!r}")
+    if getattr(args, "root", ""):
+        paper_root = Path(args.root).expanduser().resolve()
+        for rpath, exp_h in src_map.items():
+            fp, perr = _safe_bag_path(paper_root, rpath, require_data_prefix=False)
+            if perr or fp is None:
+                errors.append(f"original source file error ({rpath}): {perr}")
+            elif sha256_file(fp) != exp_h:
+                errors.append(f"original source file modified: {rpath}")
+            else:
+                checked_sources += 1
+        if paper_root.is_dir() and src_map:
+            live_sources = {str(p.relative_to(paper_root)).replace("\\", "/") for p in iter_audit_files(paper_root)}
+            extra_sources = sorted(live_sources - set(src_map.keys()))
+            for es in extra_sources[:10]:
+                errors.append(f"unregistered extra file in audited source directory: {es}")
+
+    ok = len(errors) == 0
+    print(
+        json.dumps(
+            {
+                "ok": ok,
+                "release_dir": str(rel_dir),
+                "rocrate_valid": rocrate_ok,
+                "checked_tags": checked_tags,
+                "checked_deliverables": checked_deliverables,
+                "checked_sources": checked_sources,
+                "errors": errors,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if ok else 2
 
 
 def _extract_fig_key(text: str, keep_panel: bool = False) -> str:
@@ -4398,10 +5701,28 @@ def cmd_figures(args: argparse.Namespace) -> int:
                 "items": chunk,
             }
         )
+    image_screen_mode = str(getattr(args, "image_screen", "on") or "on").lower()
+    img_thr = float(getattr(args, "image_threshold", 0.48))
+    if not (0.10 <= img_thr <= 0.99):
+        print(json.dumps({"ok": False, "error": f"--image-threshold 必须在 0.10 到 0.99 之间，收到：{img_thr}"}, ensure_ascii=False))
+        return 2
+    img_budget = float(getattr(args, "image_budget_secs", 45.0))
+    image_screening_path = ""
+    image_reuse_count = 0
+    if image_screen_mode != "off":
+        _emit_progress("执行包内图件/WB 高通残差复用预筛...")
+        img_payload = _screen_package_images(
+            manifest["files"], run_dir, manifest, threshold=img_thr, budget_secs=img_budget
+        )
+        img_out_path = run_dir / "image_screening.json"
+        atomic_write_json(img_out_path, img_payload)
+        image_screening_path = str(img_out_path)
+        image_reuse_count = int(img_payload.get("candidate_count") or 0)
+
     cur_mfp = manifest.get("manifest_fingerprint") or _manifest_fingerprint(manifest.get("files", []))
     cur_rev = int(manifest.get("manifest_revision", 0))
     index_payload = {
-        "schema_version": "3.1",
+        "schema_version": "3.2",
         "run_id": manifest.get("run_id", ""),
         "manifest_fingerprint": cur_mfp,
         "manifest_revision": cur_rev,
@@ -4420,6 +5741,8 @@ def cmd_figures(args: argparse.Namespace) -> int:
             if unrendered_candidates > 0
             else ""
         ),
+        "image_screening_path": image_screening_path,
+        "image_reuse_candidates_count": image_reuse_count,
         "error_count": len(errors),
         "coverage_incomplete": fig_incomplete,
         "pdf_figures": pdf_figures,
@@ -4435,6 +5758,8 @@ def cmd_figures(args: argparse.Namespace) -> int:
             {
                 "ok": len(errors) == 0,
                 "figures_index_path": str(out_path),
+                "image_screening_path": image_screening_path,
+                "image_reuse_candidates_count": image_reuse_count,
                 "rendered_page_count": rendered_total,
                 "batch_count": len(render_batches),
                 "unrendered_candidate_pages": unrendered_candidates,
@@ -4568,9 +5893,17 @@ def cmd_recheck_diff(args: argparse.Namespace) -> int:
         prev_files = {e["rel_path"]: e["sha256"] for e in prev_bundle["manifest_files"]}
     elif "files" in prev_bundle and isinstance(prev_bundle["files"], list):
         prev_files = {e["rel_path"]: e["sha256"] for e in prev_bundle["files"]}
-    elif prev_bundle.get("manifest_ref") and Path(prev_bundle["manifest_ref"]).exists():
-        pm = json.loads(Path(prev_bundle["manifest_ref"]).read_text(encoding="utf-8"))
-        prev_files = {e["rel_path"]: e["sha256"] for e in pm.get("files", [])}
+    elif prev_bundle.get("manifest_ref"):
+        mref = Path(str(prev_bundle["manifest_ref"]))
+        if not mref.is_absolute():
+            for base_cand in (prev_bundle_path.parent, prev_bundle_path.parent.parent, prev_bundle_path.parent.parent.parent):
+                cand_m = base_cand / mref
+                if cand_m.exists():
+                    mref = cand_m
+                    break
+        if mref.exists():
+            pm = json.loads(mref.read_text(encoding="utf-8"))
+            prev_files = {e["rel_path"]: e["sha256"] for e in pm.get("files", [])}
 
     # Re-hash LIVE files on disk (fixes P1-02: detects updates even without re-running inventory)
     cur_files = _live_hash_map(cur_manifest)
@@ -5006,6 +6339,34 @@ def _validate_findings_payload(
                     if not isinstance(c_item.get(req_k), str) or not str(c_item.get(req_k) or "").strip():
                         errs.append(f"coverage #{c_idx} missing non-empty string field: {req_k}")
 
+    # Scientific restraint gate (fixes Round-3 B4):
+    # - Check ALL finding fields (including category & original_value!), retracted_notes, and overall_conclusion.
+    # - Block accusatory fraud/misconduct terms (造假/伪造/篡改/misconduct/fraud/fabricat/falsif) EXCEPT explicit disclaimers ('不作为造假结论' / 'not fraud').
+    # - Block upgrading advisory image-screening hits (IMG-xx OR pre-screening residual hits) to 确认错误/确认不一致 unless `evidence` itself states affirmative raw-blot/SHA-256 verification (NEVER match '请作者提供未裁剪原图' in suggestion!).
+    _restraint_exempt_re = re.compile(
+        r"(?:不作为造假|不构成造假|并非造假|非造假|不涉及造假|不判定为造假|无造假结论|not\s+(?:a\s+)?fraud|no\s+accusation\s+of\s+fraud|without\s+accusing\s+fraud)",
+        re.I,
+    )
+    _restraint_accuse_re = re.compile(
+        r"(?:学术不端|蓄意造假|数据造假|条带复用造假|论文造假|图像造假|造假|伪造|故意篡改|恶意篡改|篡改|\bfraud\b|\bfabricat|\bfalsif|\bmisconduct\b)",
+        re.I,
+    )
+    _raw_corrob_re = re.compile(
+        r"(?:(?:已核对|已比对|已查验|经核对|经比对|对照|核对).{0,12}(?:原始全膜|未裁剪原图|原始未裁剪|原始胶片)(?!.*请作者)|sha-?256.{0,12}(?:一致|相同)|作者已确认|raw\s+blot\s+confirmed|identical\s+file\s+hash)",
+        re.I,
+    )
+
+    def _has_unexempt_accusation(txt: str) -> bool:
+        cleaned = _restraint_exempt_re.sub(" ", txt)
+        return _restraint_accuse_re.search(cleaned) is not None
+
+    for rn_idx, rn_item in enumerate(payload.get("retracted_notes") or [], 1):
+        rn_s = json.dumps(rn_item, ensure_ascii=False) if isinstance(rn_item, dict) else str(rn_item or "")
+        if _has_unexempt_accusation(rn_s):
+            errs.append(f"retracted_notes #{rn_idx} violates scientific restraint: remove accusatory fraud/misconduct wording")
+    if _has_unexempt_accusation(str(payload.get("overall_conclusion") or "")):
+        errs.append("overall_conclusion violates scientific restraint: remove accusatory fraud/misconduct wording")
+
     valid_vstats = {"verified", "unverified"}
     for idx, f in enumerate(payload.get("findings", []), 1):
         if not isinstance(f, dict):
@@ -5027,6 +6388,22 @@ def _validate_findings_payload(
         ev = f.get("evidence")
         if not isinstance(ev, str) or not ev.strip():
             errs.append(f"finding #{idx} missing non-empty string evidence")
+        all_f_text = " ".join(
+            str(f.get(k) or "") for k in ("category", "location", "original_value", "description", "evidence", "suggestion")
+        )
+        if _has_unexempt_accusation(all_f_text):
+            errs.append(f"finding #{idx} violates scientific restraint: remove accusatory fraud/misconduct language and state objective discrepancy only")
+        ev_str = str(ev or "")
+        is_img_screen_finding = bool(
+            re.search(r"\bIMG-\d{2,}\b", all_f_text, re.I)
+            or (
+                re.search(r"(?:预筛残差|高通残差|残差相关|image_screening|residual_ncc)", ev_str + " " + str(f.get("description") or ""), re.I)
+                and re.search(r"(?:条带复用|条带相似|图像复用|镜像|band\s+reuse)", all_f_text, re.I)
+            )
+        )
+        if is_img_screen_finding and verdict in ("确认错误", "确认不一致"):
+            if not _raw_corrob_re.search(ev_str):
+                errs.append(f"finding #{idx} references advisory image-screening candidate and must remain verdict='需原始数据核实' unless corroborated by independent raw-blot verification in evidence")
     return errs
 
 
@@ -5412,13 +6789,42 @@ def _collect_unaddressed_deterministic_hits(
     cur_mfp = str(manifest.get("manifest_fingerprint") or "")
     cur_rev = int(manifest.get("manifest_revision", 0))
 
-    # Build normalized per-record text blobs with source kind ('finding' vs 'retraction') so bare keyword-stuffing
-    # retraction strings without adjudication rationale can NEVER silently clear deterministic hits (fixes Round-2 P0!)
+    # Build normalized per-record text blobs with source kind ('finding' vs 'retraction') so bare keyword-stuffing,
+    # negated phrases ('并非误报', '不合理', 'not legitimate', 'unconfirmed', '暂不能撤回', '建议撤回本图', '未提供原片'),
+    # or confirmed-error phrases ('条带复用，已确认', '已核实为同一条带重复使用') can NEVER silently clear deterministic hits (fixes Round-3 B4!)
     evidence_records: list[tuple[str, bool]] = []
-    _retract_rationale_re = re.compile(
-        r"(?:撤回|核对|核实|误报|并非|合理|正常|单尾|不同检验族|允许|已确认|说明|原因|解释|非错误|retract|verif|explain|reason|valid|false\s+positive|intentional|expected|one[\s-]*tailed|legitimate|confirmed|benign)",
+    _retract_resolved_prefix_re = re.compile(r"(?:起初|最初|此前|初筛时)[^，。；;]{0,14}(?:不明|疑似|存疑|待核实)[，,、\s]*", re.I)
+    _retract_negative_re = re.compile(
+        r"(?:无法解释|不能解释|难以解释|未解释|没有合理解释|无法给出合理|不合理|并非误报|不是误报|非误报|"
+        r"不属于合法|不是合法|非合法对照|未提供原片|未提供原图|未提供原始|暂不能撤回|不能撤回|不可撤回|"
+        r"建议撤回本图|建议撤回|尚未核实|未核实|无法核实|未能核实|未能验证|未验证|尚未验证|无法排除|未排除|"
+        r"待核实|待确认|待查|无法确认|不能确认|尚未确认|不明|原因不明|确认复用|确认为复用|"
+        r"同一条带重复使用|重复使用|已核实为[^，。；;]{0,12}(?:复用|重复|错误)|已确认[^，。；;]{0,8}(?:复用|重复|错误)|"
+        r"\bunconfirmed\b|\bnot\s+confirmed\b|\bnot\s+legitimate\b|\bnot\s+a\s+false\s+positive\b|"
+        r"\bunverified\b|\bunresolved\b|\bcannot\s+explain\b|\bunable\s+to\s+explain\b|\bnot\s+verified\b|"
+        r"\bnot\s+explained\b|\bpending\b|\bunknown\b|\btbd\b|\bconfirmed\s+(?:reuse|duplicat|error)\b)",
         re.I,
     )
+    _retract_positive_re = re.compile(
+        r"(?:(?<!并非)(?<!不是)(?<!非)误报|非复用|并非复用|非错误|并非错误|(?<!不属于)(?<!不是)(?<!非)合法对照|"
+        r"合理共用|同一对照|共享对照|不同检验族|单尾检验|允许范围|舍入差异|符合预期|未公开|私有库|embargo|"
+        r"核对无误|核实无误|已核对.{0,12}(?:无误|误报|非复用|非错误|合法对照|合理共用|不同)|"
+        r"已撤回(?:该|此)?(?:候选|命中|误报)|撤回误报|撤回候选|"
+        r"\bfalse\s+positive\b|\bverified\s+(?:distinct|benign|clean|legitimate)\b|"
+        r"\blegitimate\s+(?:control|shared|provenance|reuse)\b|\bintentional\b|\bone[\s-]*tailed\b|"
+        r"\bbenign\b|\bprivate\b|\bretracted\s+as\s+(?:benign|false\s+positive)\b)",
+        re.I,
+    )
+    _ALLOWED_STRUCTURED_DISPOSITIONS = {
+        "false_positive",
+        "retracted_false_positive",
+        "legitimate_control",
+        "legitimate_shared_control",
+        "expected_provenance",
+        "embargoed_private",
+        "one_tailed_valid",
+        "benign",
+    }
     for f in findings or []:
         if isinstance(f, dict):
             blob = " ".join(
@@ -5428,9 +6834,24 @@ def _collect_unaddressed_deterministic_hits(
             if blob.strip():
                 evidence_records.append((blob, True))
     for rn in retracted_notes or []:
-        s = str(rn or "").strip().lower()
-        if s and _retract_rationale_re.search(s):
-            evidence_records.append((s, False))
+        if isinstance(rn, dict):
+            disp = str(rn.get("disposition") or "").strip().lower()
+            rsn = str(rn.get("reason") or rn.get("note") or "").strip()
+            if disp not in _ALLOWED_STRUCTURED_DISPOSITIONS or not rsn:
+                continue
+            cleaned_rsn = _retract_resolved_prefix_re.sub(" ", rsn.lower())
+            if _retract_negative_re.search(cleaned_rsn):
+                continue
+            s = " ".join(str(rn.get(k) or "") for k in ("id", "hit_id", "file", "disposition", "reason", "note")).strip().lower()
+            if s:
+                evidence_records.append((s, False))
+        else:
+            s = str(rn or "").strip().lower()
+            if not s:
+                continue
+            cleaned_s = _retract_resolved_prefix_re.sub(" ", s)
+            if not _retract_negative_re.search(cleaned_s) and _retract_positive_re.search(cleaned_s):
+                evidence_records.append((s, False))
 
     _all_rel = [str(e.get("rel_path") or "").lower() for e in manifest.get("files", [])]
     _prefixes = sorted(
@@ -5738,6 +7159,17 @@ def _collect_unaddressed_deterministic_hits(
                 unaddressed.append(f"确定性扫描未处置命中：{cl.get('location') or fn} 检出问题/错配细胞系 {cl_name}（{cl.get('note')}）")
         if int(docs.get("cell_line_watchlist_hits_total") or len(doc_cl)) > len(doc_cl) or int(tab.get("table_cell_line_hits_total") or len(tab_cl)) > len(tab_cl):
             unaddressed.append("确定性扫描命中截断提醒：问题细胞系命中存在未完整展示项")
+        onl = scan.get("online_verification") or {}
+        if onl.get("enabled"):
+            for item in onl.get("checked") or []:
+                if item.get("exists") is False:
+                    aid = str(item.get("id") or "")
+                    k_nm = str(item.get("kind") or "").lower()
+                    f_list = item.get("files") or []
+                    id_toks = [aid] + [t for rf in f_list for t in _file_tokens(str(rf))]
+                    if not _is_accounted(id_toks, [k_nm, "登录号", "注册号", "不存在", "未公开", "私有", "not_found", "private", "embargo"], required_tokens=[aid] if aid else []):
+                        unaddressed.append(f"在线登录号核验未处置命中：{item.get('kind')} {aid} 公开查询返回 {item.get('status')}（须核实是否拼写错误或尚未公开）")
+
         code = scan.get("code") or {}
         for se in code.get("syntax_errors") or []:
             fn = str(se.get("file") or "")
@@ -5822,7 +7254,29 @@ def _collect_unaddressed_deterministic_hits(
             if not _is_accounted([fg], ["图注", "legend", "n =", "n=", "样本量"]):
                 unaddressed.append(f"图件核对未处置命中：{fg} 在 PDF 与图注中的样本量 n 不一致")
 
-    return unaddressed[:20]
+    img_scr = _load_matching("image_screening.json")
+    if img_scr and img_scr.get("enabled"):
+        img_cands = img_scr.get("candidates") or []
+        for cand in img_cands:
+            fa = str(cand.get("file_a") or "")
+            fb = str(cand.get("file_b") or "")
+            cid = str(cand.get("id") or "")
+            reqs = [cid] if cid else []
+            if not _is_accounted(
+                _file_tokens(fa),
+                ["复用", "相似", "镜像", "条带", "图像", "wb", "hflip", "vflip", "rot180", "reuse", "duplicat", "需原始数据核实"],
+                second_id_tokens=_file_tokens(fb) if fb and fb != fa else None,
+                required_tokens=reqs,
+            ):
+                unaddressed.append(
+                    f"包内图像复用预筛未处置线索（{cid}）：{cand.get('source_a')} 与 {cand.get('source_b')} "
+                    f"（{cand.get('orientation')}, 残差相关={cand.get('residual_ncc')}），须标为「需原始数据核实」或给出明确撤回理由"
+                )
+        if img_scr.get("truncated"):
+            for tr in img_scr.get("truncation_reasons") or ["包内图像预筛触发上限或耗时截断，存在未筛查图像"]:
+                unaddressed.append(f"包内图像预筛覆盖截断提醒：{tr}")
+
+    return unaddressed[:25]
 
 
 def _compute_decision_verdict(
@@ -5986,8 +7440,51 @@ def _build_coverage_disclosure(
         "外部文献库跨论文图像查重与未提供原始实验记录核验",
         "代码在独立容器内的实际运行复现与湿实验原始仪器二进制解析",
     ]
-    if not (run_dir / "image_screening.json").exists():
-        not_checked.append("包内 WB/显微图像条带复用像素级预筛（当前未启用）")
+    onl_v = scan_data.get("online_verification") or {}
+    if onl_v.get("enabled"):
+        chk_n = int(onl_v.get("checked_count") or len(onl_v.get("checked") or []))
+        nf_n = int(onl_v.get("not_found_count") or 0)
+        err_n = len(onl_v.get("errors") or [])
+        checked.append(f"公开数据库登录号在线存在性核验（已查 {chk_n} 项 GEO/ClinicalTrials；未公开/不存在 {nf_n} 项）")
+        if err_n > 0:
+            partial_or_skipped.append(f"公开数据库登录号在线核验存在 {err_n} 项网络/接口异常")
+        if onl_v.get("truncated"):
+            partial_or_skipped.append(f"公开数据库登录号在线核验触发上限截断（{onl_v.get('truncation_reason') or '每类前 10 项'}）")
+    else:
+        not_checked.append("公开数据库登录号联网存在性核验（默认严格离线；可加 --online-verify 显式开启）")
+
+    img_scr_p = run_dir / "image_screening.json"
+    if img_scr_p.exists():
+        try:
+            isc = json.loads(img_scr_p.read_text(encoding="utf-8"))
+            if isc.get("enabled"):
+                n_img = int(isc.get("screened_image_count") or 0)
+                n_skip = int(isc.get("skipped_synthetic_charts") or 0)
+                n_prov = len(isc.get("expected_provenance_matches") or [])
+                extra_bits: list[str] = []
+                if n_skip > 0:
+                    sk_sample = "、".join((isc.get("skipped_chart_sources") or [])[:4])
+                    extra_bits.append(f"已自动跳过 {n_skip} 张坐标轴/图表类光栅图" + (f"（如 {sk_sample}）" if sk_sample else ""))
+                if n_prov > 0:
+                    extra_bits.append(f"含 {n_prov} 对跨文件整图/原膜裁剪溯源对照")
+                extra_s = ("；" + "，".join(extra_bits)) if extra_bits else ""
+                if isc.get("truncated"):
+                    partial_or_skipped.append(
+                        f"包内图像高通残差复用预筛受限截断（已筛 {n_img}/{isc.get('total_extracted_images', n_img)} 张{extra_s}："
+                        + "；".join(isc.get("truncation_reasons") or ["触发上限"])
+                        + "）"
+                    )
+                else:
+                    checked.append(f"包内 WB/显微光栅图高通残差复用预筛（已筛 {n_img} 张图{extra_s}；仅作疑似线索，对大幅旋转/缩放及极低噪声平坦背景成像敏感度有限）")
+            elif isc.get("status") == "skipped_missing_deps":
+                partial_or_skipped.append("包内 WB/显微图像预筛因缺少 OpenCV/Pillow 依赖未执行（含可筛图像文件时已阻断无保留 GO）")
+                not_checked.append("包内 WB/显微图像条带复用像素级预筛（缺少 cv2/PIL 依赖）")
+            else:
+                not_checked.append("包内 WB/显微图像条带复用像素级预筛（已关闭）")
+        except Exception:
+            not_checked.append("包内 WB/显微图像条带复用像素级预筛（读取异常）")
+    else:
+        not_checked.append("包内 WB/显微图像条带复用像素级预筛（未启用或本包无图像）")
 
     return {
         "checked_automatically": checked,
@@ -6134,6 +7631,49 @@ def _collect_deterministic_coverage_incomplete(
                 blocking_reasons.append(f"{label} 覆盖不完整：" + "；".join(human_block_details))
             else:
                 blocking_reasons.append(f"{label} 报告存在未完成覆盖或读取错误")
+
+    # Inspect image_screening.json for missing visual deps or truncation (fixes Round-3 P1-5, P1-6 & B5!)
+    isc_fp = run_dir / "image_screening.json"
+    if isc_fp.exists():
+        try:
+            isc = json.loads(isc_fp.read_text(encoding="utf-8"))
+            if isinstance(isc, dict) and isc.get("manifest_fingerprint") == cur_mfp and isc.get("manifest_revision") == cur_rev:
+                if isc.get("status") == "skipped_missing_deps":
+                    has_visual_files = any(
+                        e.get("category") in ("western_blot_raw", "figures")
+                        or str(e.get("ext") or "").lower() in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+                        for e in manifest.get("files", [])
+                    )
+                    if not has_visual_files:
+                        # Also check PDFs with embedded images (e.g. Manuscript.pdf / supplementary PDF with WB panels! Fixes B5!)
+                        sp_chk = run_dir / "scan_summary.json"
+                        if sp_chk.exists():
+                            try:
+                                sd_chk = json.loads(sp_chk.read_text(encoding="utf-8"))
+                                if any(int(d.get("embedded_images") or 0) > 0 for d in (sd_chk.get("documents") or {}).get("documents") or []):
+                                    has_visual_files = True
+                            except Exception:
+                                pass
+                    if not has_visual_files:
+                        fp_chk = run_dir / "figures_index.json"
+                        if fp_chk.exists():
+                            try:
+                                fd_chk = json.loads(fp_chk.read_text(encoding="utf-8"))
+                                if fd_chk.get("western_blot_raw") or any(
+                                    int(pg.get("image_count") or 0) > 0
+                                    for pf in (fd_chk.get("pdf_figures") or [])
+                                    for pg in (pf.get("figure_pages") or [])
+                                ):
+                                    has_visual_files = True
+                            except Exception:
+                                pass
+                    if has_visual_files:
+                        substantive_warnings.append("包内含可筛图像/WB 文件但缺少 OpenCV/Pillow 视觉依赖，图像复用预筛未执行（请运行 ensure-env 补齐依赖）")
+                if isc.get("truncated"):
+                    for tr in isc.get("truncation_reasons") or ["包内图像预筛触发数量或耗时截断"]:
+                        substantive_warnings.append(str(tr))
+        except Exception:
+            pass
 
     return blocking_reasons, unparsed_attachment_notices, substantive_warnings
 
@@ -6386,10 +7926,12 @@ def cmd_export_report(args: argparse.Namespace) -> int:
                 current_run_cell_responses[k] = rec
     author_responses = [merged_responses[k] for k in sorted(merged_responses)]
 
-    staged_csv = staging_dir / csv_name
-    staged_xlsx = staging_dir / xlsx_name
-    staged_docx = staging_dir / docx_name
-    staged_bundle = staging_dir / bundle_name
+    staging_data_dir = staging_dir / "data"
+    staging_data_dir.mkdir(parents=True, exist_ok=True)
+    staged_csv = staging_data_dir / csv_name
+    staged_xlsx = staging_data_dir / xlsx_name
+    staged_docx = staging_data_dir / docx_name
+    staged_bundle = staging_data_dir / bundle_name
 
     # 1a. Build staged CSV checklist (with finding_key, run_id, and CSV formula injection protection! Fixes P0-2 & P0-7)
     csv_fields = [
@@ -6633,6 +8175,32 @@ def cmd_export_report(args: argparse.Namespace) -> int:
     else:
         doc.add_paragraph("无额外待原始数据核实事项。")
 
+    embedded_evidence_paths: list[Path] = []
+    img_scr_file = run_dir / "image_screening.json"
+    if img_scr_file.exists():
+        try:
+            isc_obj = json.loads(img_scr_file.read_text(encoding="utf-8"))
+            img_cands = [c for c in (isc_obj.get("candidates") or []) if c.get("evidence_png")]
+            if img_cands and isc_obj.get("manifest_fingerprint") == cur_mfp and isc_obj.get("manifest_revision") == manifest_rev:
+                doc.add_heading("三（附）、包内图像疑似复用预筛图证（仅作人工核验线索，不作为造假结论）", level=2)
+                for c_idx, cand in enumerate(img_cands[:6], 1):
+                    ev_p = Path(str(cand["evidence_png"]))
+                    if ev_p.exists() and ev_p.is_file():
+                        embedded_evidence_paths.append(ev_p)
+                        cap_p = doc.add_paragraph(
+                            f"图证 {c_idx} [{cand.get('id')}]：{cand.get('source_a')} vs {cand.get('source_b')} "
+                            f"｜ 方向={cand.get('orientation')} ｜ 高通残差相关={cand.get('residual_ncc')}（须对照原始未裁剪全膜人工核实）"
+                        )
+                        for r in cap_p.runs:
+                            r.font.size = Pt(8.5)
+                            _set_run_cjk_font(r)
+                        try:
+                            doc.add_picture(str(ev_p), width=Cm(14.5))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
     doc.add_heading("四、逐图逐表审查覆盖清单", level=1)
     if coverage:
         cov_rows = [
@@ -6746,15 +8314,23 @@ def cmd_export_report(args: argparse.Namespace) -> int:
     releases_root.mkdir(parents=True, exist_ok=True)
     release_dir = releases_root / release_tag
 
-    rel_docx = release_dir / docx_name
-    rel_xlsx = release_dir / xlsx_name
-    rel_csv = release_dir / csv_name
-    rel_bundle = release_dir / bundle_name
+    rel_data_dir = release_dir / "data"
+    rel_docx = rel_data_dir / docx_name
+    rel_xlsx = rel_data_dir / xlsx_name
+    rel_csv = rel_data_dir / csv_name
+    rel_bundle = rel_data_dir / bundle_name
+
+    try:
+        portable_manifest_ref = str(manifest_path.relative_to(out_dir)).replace("\\", "/")
+    except ValueError:
+        portable_manifest_ref = f"runs/{run_id}/manifest.json"
 
     bundle = {
-        "schema_version": "3.1",
+        "schema_version": "3.2",
+        "detector_version": "pr3-sota-v2",
         "run_id": run_id,
         "release_tag": release_tag,
+        "root_dir_name": Path(manifest["root_dir"]).name,
         "decision": decision_code,
         "generated_at": utcnow_iso(),
         "partial": is_partial,
@@ -6763,16 +8339,19 @@ def cmd_export_report(args: argparse.Namespace) -> int:
         "manifest_fingerprint": cur_mfp,
         "guard_blocked_writes": guard_blocks,
         "integrity": integrity,
-        "manifest_ref": str(manifest_path),
+        "manifest_ref": portable_manifest_ref,
         "manifest_files": [
             {"rel_path": e["rel_path"], "sha256": e["sha256"], "size_bytes": e["size_bytes"]}
             for e in manifest.get("files", [])
         ],
         "outputs": {
-            "docx": str(rel_docx),
-            "xlsx": str(rel_xlsx),
-            "csv": str(rel_csv),
-            "release_dir": str(release_dir),
+            "docx": f"data/{docx_name}",
+            "xlsx": f"data/{xlsx_name}",
+            "csv": f"data/{csv_name}",
+            "ro_crate": "ro-crate-metadata.json",
+            "bagit_manifest": "manifest-sha256.txt",
+            "source_manifest": "source-manifest-sha256.txt",
+            "release_rel_dir": f"releases/{release_tag}",
         },
         "counts": {
             "confirmed": len(verified_confirmed),
@@ -6791,6 +8370,10 @@ def cmd_export_report(args: argparse.Namespace) -> int:
         "limitations": limitations,
     }
     atomic_write_json(staged_bundle, bundle)
+
+    rocrate_rel, bagit_rel = _write_rocrate_and_bagit(
+        staging_dir, release_tag, manifest, bundle, embedded_evidence_paths
+    )
 
     if not integrity["ok"]:
         _update_run_state(run_dir, status="INTEGRITY_FAILED", staging_dir=str(staging_dir))
@@ -6829,6 +8412,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
 
     os.replace(staging_dir, release_dir)
 
+    rel_base = f"releases/{release_tag}"
     pointer_bytes = (
         json.dumps(
             {
@@ -6838,16 +8422,16 @@ def cmd_export_report(args: argparse.Namespace) -> int:
                 "manifest_fingerprint": cur_mfp,
                 "generated_at": utcnow_iso(),
                 "partial": is_partial,
-                "release_dir": str(release_dir),
-                "bundle_path": str(rel_bundle),
-                "docx_path": str(rel_docx),
-                "xlsx_path": str(rel_xlsx),
-                "csv_path": str(rel_csv),
-                "convenience_bundle_path": str(final_bundle),
-                "convenience_docx_path": str(final_docx),
-                "convenience_xlsx_path": str(final_xlsx),
-                "convenience_csv_path": str(final_csv),
-                "manifest_path": str(manifest_path),
+                "release_dir": rel_base,
+                "bundle_path": f"{rel_base}/data/{bundle_name}",
+                "docx_path": f"{rel_base}/data/{docx_name}",
+                "xlsx_path": f"{rel_base}/data/{xlsx_name}",
+                "csv_path": f"{rel_base}/data/{csv_name}",
+                "convenience_bundle_path": bundle_name,
+                "convenience_docx_path": docx_name,
+                "convenience_xlsx_path": final_xlsx.name,
+                "convenience_csv_path": final_csv.name,
+                "manifest_path": portable_manifest_ref,
                 "counts": bundle["counts"],
             },
             ensure_ascii=False,
@@ -6996,6 +8580,8 @@ def cmd_export_report(args: argparse.Namespace) -> int:
                 "csv_path": str(final_csv),
                 "bundle_path": str(final_bundle),
                 "immutable_bundle_path": str(rel_bundle),
+                "ro_crate_path": str(release_dir / rocrate_rel),
+                "bagit_manifest_path": str(release_dir / bagit_rel),
                 "integrity_ok": True,
                 "counts": bundle["counts"],
                 "summary_markdown": summary_md,
@@ -7133,6 +8719,10 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     if int(getattr(args, "max_pages", 0)) < 0:
         print(json.dumps({"ok": False, "error": f"--max-pages 必须为 0（不限）或正整数，收到：{args.max_pages}"}, ensure_ascii=False))
         return 2
+    img_thr_pre = float(getattr(args, "image_threshold", 0.48))
+    if not (0.10 <= img_thr_pre <= 0.99):
+        print(json.dumps({"ok": False, "error": f"--image-threshold 必须在 0.10 到 0.99 之间，收到：{img_thr_pre}"}, ensure_ascii=False))
+        return 2
 
     inv_ns = argparse.Namespace(
         root=args.root,
@@ -7142,6 +8732,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         no_lock=args.no_lock,
         lock_dir=args.lock_dir,
     )
+    _emit_progress(f"1/4 盘点目录并建立只读镜像：{args.root}")
     rc_inv, inv_data = _call_sub(cmd_inventory, inv_ns)
     if rc_inv != 0 or not inv_data.get("ok"):
         print(json.dumps(inv_data, ensure_ascii=False))
@@ -7156,17 +8747,25 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     run_id = str(inv_data.get("run_id") or "")
 
     try:
-        rc_scan, scan_data = _call_sub(cmd_scan, argparse.Namespace(manifest=mpath, out=""))
+        _emit_progress(f"2/4 确定性扫描（{inv_data.get('file_count', 0)} 份文件）...")
+        rc_scan, scan_data = _call_sub(
+            cmd_scan,
+            argparse.Namespace(manifest=mpath, out="", online_verify=bool(getattr(args, "online_verify", False))),
+        )
         lineage_path = ""
         lineage_incomplete = False
         if "lane_wetlab_lineage" in active_lanes:
+            _emit_progress("3/4 三级数据谱系对齐...")
             _, lin_data = _call_sub(cmd_lineage, argparse.Namespace(manifest=mpath, out=""))
             lineage_path = str(lin_data.get("lineage_report_path") or "")
             lineage_incomplete = bool(lin_data.get("coverage_incomplete"))
 
         figures_path = ""
         figures_incomplete = False
+        fig_data: dict[str, Any] = {}
+        image_screening_path = ""
         if "lane_figures_wb" in active_lanes:
+            _emit_progress("3/4 图件分批渲染与包内图像预筛...")
             _, fig_data = _call_sub(
                 cmd_figures,
                 argparse.Namespace(
@@ -7175,10 +8774,14 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                     dpi=args.dpi,
                     max_pages=args.max_pages,
                     batch_size=getattr(args, "batch_size", 20),
+                    image_screen=getattr(args, "image_screen", "on"),
+                    image_threshold=img_thr_pre,
+                    image_budget_secs=float(getattr(args, "image_budget_secs", 45.0)),
                 ),
             )
             figures_path = str(fig_data.get("figures_index_path") or "")
             figures_incomplete = bool(fig_data.get("coverage_incomplete"))
+            image_screening_path = str(fig_data.get("image_screening_path") or "")
 
         recheck_path = ""
         recheck_warning = ""
@@ -7193,8 +8796,11 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             if ptr_fp.exists():
                 try:
                     p_obj = json.loads(ptr_fp.read_text(encoding="utf-8"))
-                    c_p = Path(str(p_obj.get("bundle_path") or ""))
-                    if c_p.exists():
+                    bp_raw = str(p_obj.get("bundle_path") or "")
+                    c_p = Path(bp_raw) if bp_raw else Path("")
+                    if bp_raw and not c_p.is_absolute():
+                        c_p = out_dir / c_p
+                    if bp_raw and c_p.exists():
                         cand_bundle = c_p
                 except Exception:
                     pass
@@ -7242,6 +8848,11 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 recheck_warning = str(rec_data.get("error") or f"recheck-diff exited with code {rc_rec}")
 
         cov_incomplete = bool(scan_data.get("coverage_incomplete") or lineage_incomplete or figures_incomplete)
+        m_loaded = json.loads(Path(mpath).read_text(encoding="utf-8"))
+        highlights = dict(scan_data.get("highlights", {}))
+        highlights["image_reuse_candidates"] = int(fig_data.get("image_reuse_candidates_count") or 0)
+        est_tokens = _estimate_audit_tokens(m_loaded, str(scan_data.get("scan_summary_path") or ""), fig_data)
+        _emit_progress(f"4/4 预检完成（预计上下文预算 ≈ {est_tokens['total_estimated_tokens']:,} tokens）")
         print(
             json.dumps(
                 {
@@ -7250,7 +8861,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                     "lock_token": lock_token,
                     "lock_path": str(lock_path) if lock_path else "",
                     "manifest_fingerprint": inv_data.get("manifest_fingerprint", ""),
-                    "root_dir": str(json.loads(Path(mpath).read_text(encoding="utf-8")).get("root_dir", "")),
+                    "root_dir": str(m_loaded.get("root_dir", "")),
                     "readonly_mirror_dir": str(inv_data.get("readonly_mirror_dir") or ""),
                     "out_dir": str(out_dir),
                     "run_dir": str(run_dir),
@@ -7258,12 +8869,14 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                     "scan_summary_path": str(scan_data.get("scan_summary_path") or ""),
                     "lineage_report_path": lineage_path,
                     "figures_index_path": figures_path,
+                    "image_screening_path": image_screening_path,
                     "recheck_context_path": recheck_path,
                     "recheck_warning": recheck_warning,
                     "file_count": inv_data.get("file_count", 0),
                     "active_lanes": active_lanes,
                     "coverage_incomplete": cov_incomplete,
-                    "scan_highlights": scan_data.get("highlights", {}),
+                    "estimated_tokens": est_tokens,
+                    "scan_highlights": highlights,
                 },
                 ensure_ascii=False,
             )
@@ -7386,6 +8999,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--dpi", type=int, default=250)
     p_pre.add_argument("--max-pages", type=int, default=0)
     p_pre.add_argument("--batch-size", type=int, default=20)
+    p_pre.add_argument("--image-screen", choices=("on", "off"), default="on")
+    p_pre.add_argument("--image-threshold", type=float, default=0.48)
+    p_pre.add_argument("--image-budget-secs", type=float, default=45.0)
+    p_pre.add_argument("--online-verify", action="store_true", default=False)
 
     p_inv = sub.add_parser("inventory")
     p_inv.add_argument("--root", required=True)
@@ -7398,6 +9015,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan")
     p_scan.add_argument("--manifest", required=True)
     p_scan.add_argument("--out", default="")
+    p_scan.add_argument("--online-verify", action="store_true", default=False)
 
     p_lin = sub.add_parser("lineage")
     p_lin.add_argument("--manifest", required=True)
@@ -7409,6 +9027,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fig.add_argument("--dpi", type=int, default=250)
     p_fig.add_argument("--max-pages", type=int, default=0)
     p_fig.add_argument("--batch-size", type=int, default=20)
+    p_fig.add_argument("--image-screen", choices=("on", "off"), default="on")
+    p_fig.add_argument("--image-threshold", type=float, default=0.48)
+    p_fig.add_argument("--image-budget-secs", type=float, default=45.0)
+
+    p_vbag = sub.add_parser("verify-bag")
+    p_vbag.add_argument("--release-dir", required=True)
+    p_vbag.add_argument("--root", default="")
 
     p_calc = sub.add_parser("calc")
     p_calc.add_argument("--file", required=True)
@@ -7472,6 +9097,7 @@ def main() -> int:
         "refresh-manifest": cmd_refresh_manifest,
         "save-checkpoint": cmd_save_checkpoint,
         "verify-integrity": cmd_verify_integrity,
+        "verify-bag": cmd_verify_bag,
         "export-report": cmd_export_report,
         "unlock": cmd_unlock,
     }

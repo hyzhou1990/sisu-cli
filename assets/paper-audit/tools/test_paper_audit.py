@@ -884,7 +884,8 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         backups = list((run_dir / "backups").glob("prev_csv_*.csv"))
         self.assertTrue(len(backups) >= 1)
         latest_partial = json.loads((out_dir / "latest-partial.json").read_text(encoding="utf-8"))
-        partial_bundle = json.loads(Path(latest_partial["bundle_path"]).read_text(encoding="utf-8"))
+        pb_ref = Path(latest_partial["bundle_path"])
+        partial_bundle = json.loads((pb_ref if pb_ref.is_absolute() else out_dir / pb_ref).read_text(encoding="utf-8"))
         self.assertEqual(len(partial_bundle["author_responses"]), 1)
         self.assertIn("作者已核实", partial_bundle["author_responses"][0]["author_response"])
 
@@ -1768,7 +1769,8 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         self.assertEqual(r_int.returncode, 0)
         self.assertFalse(lock_path.exists())
         lp_data = json.loads((out_dir / "latest-partial.json").read_text(encoding="utf-8"))
-        int_bundle = json.loads(Path(lp_data["bundle_path"]).read_text(encoding="utf-8"))
+        lp_ref = Path(lp_data["bundle_path"])
+        int_bundle = json.loads((lp_ref if lp_ref.is_absolute() else out_dir / lp_ref).read_text(encoding="utf-8"))
         # Fell back to safe inventory-only draft (0 unverified findings from untrusted missing-baseline checkpoint)
         self.assertEqual(int_bundle["findings"], [])
 
@@ -3249,6 +3251,465 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         r_stale = self._run_tool("export-report", "--findings", str(f_stuff), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean")
         self.assertEqual(r_stale.returncode, 2, f"Stale schema 3.0 must block official export: {r_stale.stdout}")
         self.assertEqual(self._run_tool("unlock", "--run-id", "pr2-r2", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"]).returncode, 0)
+
+    def test_pr3_image_screening_rocrate_bagit_and_portability(self):
+        """PR 3 regression tests:
+        - High-pass residual intra-package WB duplication pre-screener catches both noise-added 'same' & 'hflip'
+          duplicates (2/2), embeds evidence PNG crops in Word, strictly tags '需原始数据核实', and blocks GO if unaddressed
+        - Clean WB PDF produces 0 false positives
+        - --image-screen off cleanly disables screening
+        - W3C RO-Crate 1.2 + RFC 8493 BagIt + portable relative-path solidification_bundle.json + verify-bag pass & tamper-detect
+        - Live stderr progress + estimated_tokens + default offline online_verification.enabled == False
+        """
+        import cv2
+        import docx
+        import fitz
+        import io
+        import numpy as np
+        from PIL import Image
+
+        def _synth_blot(seed: int, lanes: int = 6, w: int = 60, h: int = 70):
+            r = np.random.default_rng(seed)
+            img = 205 + r.normal(0, 5, (h, w * lanes))
+            yy, xx = np.mgrid[0:h, 0:w]
+            for i in range(lanes):
+                cx, cy = w / 2 + r.normal(0, 4), h / 2 + r.normal(0, 3)
+                sx, sy, a = r.uniform(12, 19), r.uniform(4, 8), r.uniform(60, 170)
+                img[:, i * w : (i + 1) * w] -= a * np.exp(
+                    -(np.abs((xx - cx) / sx) ** 3 + ((yy - cy - 0.004 * (xx - cx) ** 2) / sy) ** 2)
+                )
+            img += cv2.GaussianBlur(r.normal(0, 40, img.shape), (0, 0), 6)
+            return np.clip(img, 0, 255).astype("uint8")
+
+        def _make_wb_pkg(root: Path, bad: bool) -> None:
+            (root / "raw").mkdir(parents=True)
+            A, B, C = _synth_blot(1), _synth_blot(2), _synth_blot(3)
+            if bad:
+                B[:, 240:300] = np.clip(A[:, 60:120].astype(int) + np.random.default_rng(9).normal(0, 2, (70, 60)), 0, 255)
+                C[:, 120:240] = A[:, 180:300][:, ::-1]
+            pdoc = fitz.open()
+            for lbl, im in (("Fig. 4a p-STAT5 95 kDa", A), ("Fig. 4a STAT5 95 kDa", B), ("Extended Data Fig. 2 Actin 42 kDa", C)):
+                pg = pdoc.new_page()
+                pg.insert_text((60, 60), lbl)
+                buf = io.BytesIO()
+                Image.fromarray(im).save(buf, "PNG")
+                pg.insert_image(fitz.Rect(60, 90, 420, 160), stream=buf.getvalue())
+            pdoc.save(root / "raw" / "Unprocessed_WB_blots.pdf")
+            pdoc.close()
+
+        # 1. Seeded WB duplication package -> catches BOTH duplicates, blocks GO, embeds evidence crops in Word, exports RO-Crate + BagIt!
+        d_wb_bad = self.base / "pr3_wb_bad"
+        _make_wb_pkg(d_wb_bad, True)
+        r_pf = self._run_tool("preflight", "--root", str(d_wb_bad), "--run-id", "pr3-bad", "--dpi", "100")
+        self.assertEqual(r_pf.returncode, 0, r_pf.stdout + r_pf.stderr)
+        self.assertIn("[audit", r_pf.stderr)  # Live stderr progress emitted!
+        pf_b = json.loads(r_pf.stdout)
+        self.assertEqual(pf_b["scan_highlights"]["image_reuse_candidates"], 2)
+        self.assertGreater(pf_b["estimated_tokens"]["total_estimated_tokens"], 0)
+        sc_b = json.loads(Path(pf_b["scan_summary_path"]).read_text(encoding="utf-8"))
+        self.assertFalse(sc_b["online_verification"]["enabled"])  # Strictly OFF by default!
+
+        isc = json.loads(Path(pf_b["image_screening_path"]).read_text(encoding="utf-8"))
+        self.assertTrue(isc["advisory_only"])
+        self.assertEqual(isc["verdict_guidance"], "需原始数据核实")
+        self.assertEqual(isc["candidate_count"], 2)
+        orients = {c["orientation"] for c in isc["candidates"]}
+        self.assertIn("same", orients)
+        self.assertIn("hflip", orients)
+
+        # Unaddressed image reuse candidates MUST block GO -> FIX!
+        f_empty = self.base / "pr3_empty.json"
+        f_empty.write_text(json.dumps({
+            "run_id": "pr3-bad", "manifest_fingerprint": pf_b["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "coverage": [{"item": "WB", "source_files": "raw/Unprocessed_WB_blots.pdf", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        r_exp = self._run_tool("export-report", "--findings", str(f_empty), "--manifest", pf_b["manifest_path"], "--out-dir", pf_b["out_dir"], "--clean")
+        self.assertEqual(r_exp.returncode, 0, r_exp.stdout)
+        exp_j = json.loads(r_exp.stdout)
+        self.assertEqual(exp_j["decision"], "FIX")
+
+        # Word embeds >= 2 evidence crop images!
+        wdoc = docx.Document(exp_j["docx_path"])
+        self.assertGreaterEqual(len(wdoc.inline_shapes), 2, "Word report must embed evidence crops for detected WB candidates!")
+
+        # Portable relative paths in solidification_bundle.json (ZERO absolute paths!)
+        bundle = json.loads(Path(exp_j["bundle_path"]).read_text(encoding="utf-8"))
+        self.assertFalse(Path(bundle["manifest_ref"]).is_absolute(), bundle["manifest_ref"])
+        for k_out, v_out in bundle["outputs"].items():
+            self.assertFalse(Path(str(v_out)).is_absolute(), f"Bundle output {k_out} leaked abs path: {v_out}")
+
+        # RO-Crate 1.2 + RFC 8493 BagIt verify-bag PASSES on clean release, FAILS on 1-byte tamper!
+        rel_dir = Path(exp_j["release_dir"])
+        self.assertTrue((rel_dir / "ro-crate-metadata.json").exists())
+        self.assertTrue((rel_dir / "bagit.txt").exists())
+        self.assertTrue((rel_dir / "manifest-sha256.txt").exists())
+        self.assertTrue((rel_dir / "tagmanifest-sha256.txt").exists())
+        r_vb = self._run_tool("verify-bag", "--release-dir", str(rel_dir), "--root", str(d_wb_bad))
+        self.assertEqual(r_vb.returncode, 0, r_vb.stdout)
+        vb_j = json.loads(r_vb.stdout)
+        self.assertTrue(vb_j["ok"] and vb_j["rocrate_valid"])
+        self.assertGreaterEqual(vb_j["checked_deliverables"], 5)
+        self.assertEqual(vb_j["checked_sources"], 1)
+
+        # Tampering 1 byte in a deliverable MUST cause verify-bag to fail!
+        (rel_dir / "ro-crate-metadata.json").write_text("{}\n", encoding="utf-8")
+        r_vb_bad = self._run_tool("verify-bag", "--release-dir", str(rel_dir))
+        self.assertEqual(r_vb_bad.returncode, 2)
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr3-bad", "--manifest", pf_b["manifest_path"], "--lock-token", pf_b["lock_token"]).returncode, 0)
+
+        # 2. Clean WB package -> 0 image reuse false positives & GO!
+        d_wb_clean = self.base / "pr3_wb_clean"
+        _make_wb_pkg(d_wb_clean, False)
+        pf_c = json.loads(self._run_tool("preflight", "--root", str(d_wb_clean), "--run-id", "pr3-clean", "--dpi", "100").stdout)
+        self.assertEqual(pf_c["scan_highlights"]["image_reuse_candidates"], 0)
+        f_c = self.base / "pr3_c.json"
+        f_c.write_text(json.dumps({
+            "run_id": "pr3-clean", "manifest_fingerprint": pf_c["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "coverage": [{"item": "WB", "source_files": "raw/Unprocessed_WB_blots.pdf", "status": "已核查，未发现明确错误", "note": "ok"}],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_c = json.loads(self._run_tool("export-report", "--findings", str(f_c), "--manifest", pf_c["manifest_path"], "--out-dir", pf_c["out_dir"], "--clean").stdout)
+        self.assertEqual(o_c["decision"], "GO")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr3-clean", "--manifest", pf_c["manifest_path"], "--lock-token", pf_c["lock_token"]).returncode, 0)
+
+        # 3. --image-screen off skips screening cleanly!
+        pf_off = json.loads(self._run_tool("preflight", "--root", str(d_wb_bad), "--run-id", "pr3-off", "--dpi", "100", "--image-screen", "off").stdout)
+        self.assertEqual(pf_off["image_screening_path"], "")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr3-off", "--manifest", pf_off["manifest_path"], "--lock-token", pf_off["lock_token"]).returncode, 0)
+
+    def test_pr3_round3_opus56_hardening(self) -> None:
+        """Regression tests for ALL Round-3 Claude Opus 5.6 findings (P0-1, P0-2, P1-1..P1-7, P2s)."""
+        import cv2
+        import fitz
+        import numpy as np
+        import docx as py_docx
+        import urllib.error
+        import urllib.request
+        from PIL import Image
+
+        # 1. P0-1: Synthetic bar/scatter/heatmap/flowchart graphics & smooth/JPEG unrelated blots -> 0 FP & GO!
+        rng = np.random.default_rng(77)
+        d_chart = self.base / "r3_clean_chart"
+        (d_chart / "figures").mkdir(parents=True, exist_ok=True)
+        # Create realistic synthetic bar chart (white canvas + colored solid bars + black axes/ticks)
+        chart = np.full((320, 440, 3), 255, dtype="uint8")
+        cv2.line(chart, (50, 270), (400, 270), (0, 0, 0), 2)
+        cv2.line(chart, (50, 40), (50, 270), (0, 0, 0), 2)
+        for idx_b, (x0, h_b, col) in enumerate([(80, 120, (100, 140, 200)), (160, 180, (200, 90, 90)), (240, 95, (90, 170, 110)), (320, 155, (140, 120, 180))]):
+            cv2.rectangle(chart, (x0, 270 - h_b), (x0 + 48, 270), col, -1)
+            cv2.rectangle(chart, (x0, 270 - h_b), (x0 + 48, 270), (20, 20, 20), 1)
+        Image.fromarray(chart).save(d_chart / "figures" / "Fig1_bar.png")
+        doc_pdf = fitz.open()
+        pg = doc_pdf.new_page()
+        pg.insert_image(fitz.Rect(50, 50, 350, 270), filename=str(d_chart / "figures" / "Fig1_bar.png"))
+        doc_pdf.save(d_chart / "figures" / "Fig1.pdf")
+        doc_pdf.close()
+
+        pf_ch = json.loads(self._run_tool("preflight", "--root", str(d_chart), "--run-id", "r3-chart", "--dpi", "100").stdout)
+        self.assertEqual(pf_ch["scan_highlights"]["image_reuse_candidates"], 0)
+        f_ch = self.base / "r3_ch_f.json"
+        f_ch.write_text(json.dumps({
+            "run_id": "r3-chart", "manifest_fingerprint": pf_ch["manifest_fingerprint"], "manifest_revision": 0,
+            "audit_completed": True, "findings": [],
+            "coverage": [
+                {"item": "Fig1 PNG", "source_files": "figures/Fig1_bar.png", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "Fig1 PDF", "source_files": "figures/Fig1.pdf", "status": "已核查，未发现明确错误", "note": "ok"},
+            ],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        o_ch = json.loads(self._run_tool("export-report", "--findings", str(f_ch), "--manifest", pf_ch["manifest_path"], "--out-dir", pf_ch["out_dir"], "--clean").stdout)
+        self.assertEqual(o_ch["decision"], "GO")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "r3-chart", "--manifest", pf_ch["manifest_path"], "--lock-token", pf_ch["lock_token"]).returncode, 0)
+
+        # 2. P0-1 smooth/JPEG blots -> 0 FP; 16-bit TIFF & multi-page TIFF p2 dup -> HIT; LEGIT uncropped vs cropped -> 0 FP!
+        def _blot(seed: int, noise: float = 1.0) -> Any:
+            r = np.random.default_rng(seed)
+            im = np.full((70, 360), 215.0)
+            yy, xx = np.mgrid[0:70, 0:60]
+            for li in range(6):
+                cx, cy = 30 + r.normal(0, 2), 35 + r.normal(0, 2)
+                sx, sy, a = r.uniform(16, 20), r.uniform(5, 8), r.uniform(90, 170)
+                im[:, li * 60 : (li + 1) * 60] -= a * np.exp(-(np.abs((xx - cx) / sx) ** 4 + ((yy - cy) / sy) ** 2))
+            return np.clip(im + r.normal(0, noise, im.shape), 0, 255).astype("uint8")
+
+        d_t = self.base / "r3_img_cases"
+        d_t.mkdir(parents=True, exist_ok=True)
+        for bi in range(4):
+            jb = cv2.imdecode(cv2.imencode(".jpg", _blot(100 + bi, 1.0), [int(cv2.IMWRITE_JPEG_QUALITY), 75])[1], 0)
+            Image.fromarray(jb).save(d_t / f"smooth_{bi}.png")
+        res_sm = pa._screen_package_images(
+            [{"abs_path": str(d_t / f"smooth_{bi}.png"), "rel_path": f"smooth_{bi}.png", "ext": ".png", "category": "western_blot_raw"} for bi in range(4)],
+            d_t / "run_sm",
+            {"files": [], "manifest_fingerprint": "x", "run_id": "r"},
+        )
+        self.assertEqual(res_sm["candidate_count"], 0)
+
+        # 16-bit TIFF & multipage TIFF p2 dup
+        A_b, B_b = _blot(1, 5.0), _blot(2, 5.0)
+        B_dup = B_b.copy()
+        B_dup[:, 240:300] = A_b[:, 60:120]
+        Image.fromarray((A_b.astype("uint16") * 200)).save(d_t / "a16.tif")
+        Image.fromarray((B_dup.astype("uint16") * 200)).save(d_t / "b16.tif")
+        res_16 = pa._screen_package_images(
+            [
+                {"abs_path": str(d_t / "a16.tif"), "rel_path": "a16.tif", "ext": ".tif", "category": "western_blot_raw"},
+                {"abs_path": str(d_t / "b16.tif"), "rel_path": "b16.tif", "ext": ".tif", "category": "western_blot_raw"},
+            ],
+            d_t / "run_16",
+            {"files": [], "manifest_fingerprint": "x", "run_id": "r"},
+        )
+        self.assertEqual(res_16["candidate_count"], 1)
+
+        A_self = A_b.copy()
+        A_self[:, 240:300] = A_b[:, 60:120]
+        Image.fromarray(B_b).save(d_t / "multi.tif", save_all=True, append_images=[Image.fromarray(A_self)])
+        res_mp = pa._screen_package_images(
+            [{"abs_path": str(d_t / "multi.tif"), "rel_path": "multi.tif", "ext": ".tif", "category": "western_blot_raw"}],
+            d_t / "run_mp",
+            {"files": [], "manifest_fingerprint": "x", "run_id": "r"},
+        )
+        self.assertEqual(res_mp["candidate_count"], 1)
+        self.assertEqual(res_mp["candidates"][0]["source_a"], "multi.tif p.2")
+
+        # 3. P0-2 & P1-1 & P1-2: Strict RFC 8493 BagIt (data/ payload) + RO-Crate 1.2 + hardened verify-bag + portable latest-complete.json!
+        rel_dir = Path(o_ch["release_dir"])
+        self.assertTrue((rel_dir / "data" / "论文数据固化核查报告.docx").exists())
+        self.assertTrue((rel_dir / "ro-crate-metadata.json").exists())
+        rc_j = json.loads((rel_dir / "ro-crate-metadata.json").read_text(encoding="utf-8"))
+        g_by_id = {x["@id"]: x for x in rc_j["@graph"]}
+        self.assertIn("license", g_by_id["./"])
+        self.assertTrue(all(not x["@id"].startswith("audited-source/") for x in rc_j["@graph"]))
+        self.assertFalse(any("/tmp/" in (Path(pf_ch["out_dir"]) / "latest-complete.json").read_text(encoding="utf-8") or "/Users/" in (Path(pf_ch["out_dir"]) / "latest-complete.json").read_text(encoding="utf-8") for _ in [0]))
+
+        # verify-bag rejects traversal, symlink, extra unregistered file, empty manifest, wrong Payload-Oxum, non-UTF-8
+        import shutil as _sh
+        sec_f = self.base / "secret_outside.txt"
+        sec_f.write_text("secret", encoding="utf-8")
+        sec_h = pa.sha256_file(sec_f)
+
+        def _retag(rd: Path) -> None:
+            ls = [l.split("  ", 1)[1] for l in (rd / "tagmanifest-sha256.txt").read_text(encoding="utf-8").splitlines() if "  " in l]
+            (rd / "tagmanifest-sha256.txt").write_text("".join(f"{pa.sha256_file(rd / x)}  {x}\n" for x in ls if (rd / x).exists()), encoding="utf-8")
+
+        for tag_nm, mut in [
+            ("traversal", lambda rd: ((rd / "manifest-sha256.txt").write_text((rd / "manifest-sha256.txt").read_text() + f"{sec_h}  ../secret_outside.txt\n"), _retag(rd))),
+            ("extra_root", lambda rd: (rd / "unregistered.csv").write_text("x")),
+            ("extra_data", lambda rd: (rd / "data" / "fake.png").write_text("x")),
+            ("bad_oxum", lambda rd: ((rd / "bag-info.txt").write_text("Payload-Oxum: 1.1\n"), _retag(rd))),
+            ("bad_bagit", lambda rd: ((rd / "bagit.txt").write_text("garbage\n"), _retag(rd))),
+            ("non_utf8", lambda rd: ((rd / "manifest-sha256.txt").write_bytes(b"\xff\xfe"), _retag(rd))),
+            ("empty_mf", lambda rd: ((rd / "manifest-sha256.txt").write_text(""), (rd / "tagmanifest-sha256.txt").write_text(""))),
+        ]:
+            bd = self.base / f"r3_bag_{tag_nm}"
+            _sh.copytree(rel_dir, bd)
+            mut(bd)
+            rv = self._run_tool("verify-bag", "--release-dir", str(bd))
+            self.assertEqual(rv.returncode, 2, f"verify-bag should reject {tag_nm}: {rv.stdout}")
+
+        # 4. P1-3: Real --online-verify populates valid_accessions from plain text, classifies HTTP 404 as not_found!
+        d_onl = self.base / "r3_online"
+        d_onl.mkdir(parents=True, exist_ok=True)
+        dd = py_docx.Document()
+        dd.add_paragraph("RNA-seq deposited under GSE123456. Trial NCT99999999.")
+        dd.save(d_onl / "Manuscript.docx")
+        doc_s = pa._scan_documents([{"abs_path": str(d_onl / "Manuscript.docx"), "rel_path": "Manuscript.docx", "ext": ".docx", "category": "manuscript", "sha256": "x"}])
+        self.assertEqual({x["id"] for x in doc_s["valid_accessions"]}, {"GSE123456", "NCT99999999"})
+        orig_urlopen = urllib.request.urlopen
+        try:
+            class _FakeResp(io.BytesIO):
+                status = 200
+            def _fake_open(req, timeout=5):
+                if "NCT99999999" in req.full_url:
+                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+                return _FakeResp(b'{"esearchresult":{"count":"0"}}')
+            urllib.request.urlopen = _fake_open  # type: ignore[assignment]
+            onl_res = pa._run_opt_in_online_accession_verify(doc_s, {})
+            self.assertEqual(onl_res["checked_count"], 2)
+            self.assertEqual(onl_res["not_found_count"], 2)
+            self.assertEqual(onl_res["errors"], [])
+            nct_item = next(x for x in onl_res["checked"] if x["id"] == "NCT99999999")
+            self.assertEqual(nct_item["status"], "not_found")
+            self.assertFalse(nct_item["exists"])
+        finally:
+            urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
+
+        # 5. P1-4 + P2: Negated retraction blocked, invalid --image-threshold rejected, fraud/upgrade rejected!
+        r_bad_thr = self._run_tool("preflight", "--root", str(d_chart), "--run-id", "r3-thr", "--image-threshold", "1.1")
+        self.assertEqual(r_bad_thr.returncode, 2)
+        v_errs = pa._validate_findings_payload(
+            {
+                "run_id": "r1", "manifest_fingerprint": "fp", "manifest_revision": 0, "audit_completed": True,
+                "coverage": [{"item": "WB", "source_files": "raw/WB.pdf", "status": "已核查，发现明确错误或不一致"}],
+                "findings": [{"id": "B-01", "severity": "高", "verdict": "确认错误", "verification_status": "verified",
+                              "category": "WB", "location": "raw/WB.pdf IMG-01", "original_value": "x",
+                              "description": "条带复用造假", "evidence": "score=0.9", "suggestion": "核查"}],
+            },
+            is_partial=False, expected_run_id="r1", expected_manifest_fp="fp", manifest_revision=0,
+        )
+        self.assertTrue(any("scientific restraint" in e or "需原始数据核实" in e for e in v_errs), v_errs)
+
+        # Negated retraction must NOT clear IMG-01!
+        d_neg = self.base / "r3_neg_ret"
+        d_neg.mkdir(parents=True, exist_ok=True)
+        run_neg = d_neg / "run"
+        run_neg.mkdir(parents=True, exist_ok=True)
+        man_neg = {"run_id": "rn1", "manifest_fingerprint": "mfp1", "manifest_revision": 0, "root_dir": str(d_neg), "files": [{"rel_path": "raw/WB.pdf"}]}
+        (run_neg / "image_screening.json").write_text(json.dumps({
+            "run_id": "rn1", "manifest_fingerprint": "mfp1", "manifest_revision": 0, "enabled": True,
+            "candidates": [{"id": "IMG-01", "file_a": "raw/WB.pdf", "file_b": "raw/WB.pdf", "source_a": "raw/WB.pdf p.1", "source_b": "raw/WB.pdf p.2", "orientation": "same", "residual_ncc": 0.99}],
+        }), encoding="utf-8")
+        for bad_ret in (
+            "raw/WB.pdf IMG-01 条带复用：无法解释，尚未核实",
+            "raw/WB.pdf IMG-01 条带复用，已确认",
+            "raw/WB.pdf IMG-01 条带复用不合理",
+            "raw/WB.pdf IMG-01 条带复用，并非误报",
+            "raw/WB.pdf IMG-01 条带复用，没有合理解释",
+            "raw/WB.pdf IMG-01 条带复用 unconfirmed",
+            "raw/WB.pdf IMG-01 band reuse is not legitimate",
+            "raw/WB.pdf IMG-01 条带复用，作者说是误报但未提供原片",
+            "raw/WB.pdf IMG-01 条带复用，暂不能撤回",
+        ):
+            self.assertEqual(len(pa._collect_unaddressed_deterministic_hits(run_neg, man_neg, [], [bad_ret])), 1, bad_ret)
+        for good_ret in (
+            "raw/WB.pdf IMG-01 条带相似：已核对原始全膜为误报，非复用",
+            "raw/WB.pdf IMG-01 条带相似：起初原因不明，已核对原始全膜为误报",
+            {"hit_id": "IMG-01", "file": "raw/WB.pdf", "disposition": "retracted_false_positive", "reason": "已核对原始全膜条带不同，非复用"},
+        ):
+            self.assertEqual(len(pa._collect_unaddressed_deterministic_hits(run_neg, man_neg, [], [good_ret])), 0, good_ret)
+
+        # B1: Whole-panel & 4/6-lane cropped reuse in same WB PDF MUST be caught (never silently exempted!)
+        wb_b1 = d_t / "same_pdf_reuse.pdf"
+        doc_b1 = fitz.open()
+        for im_b1 in (A_b, A_b[:, 60:300]):
+            pg_b1 = doc_b1.new_page()
+            buf_b1 = io.BytesIO()
+            Image.fromarray(im_b1).save(buf_b1, "PNG")
+            pg_b1.insert_image(fitz.Rect(40, 40, 400, 120), stream=buf_b1.getvalue())
+        doc_b1.save(wb_b1)
+        doc_b1.close()
+        res_b1 = pa._screen_package_images(
+            [{"abs_path": str(wb_b1), "rel_path": "raw/WB.pdf", "ext": ".pdf", "category": "western_blot_raw"}],
+            d_t / "run_b1",
+            {"files": [], "manifest_fingerprint": "x", "run_id": "r"},
+        )
+        self.assertGreaterEqual(res_b1["candidate_count"], 1)
+
+        # B2: Saturated 90%+ white-background WB in figures/ & Manuscript.pdf AND composite WB+bar panel!
+        sA = np.clip((A_b.astype(float) - 30.0) / 170.0 * 255.0, 0, 255).astype("uint8")
+        sB = np.clip((B_dup.astype(float) - 30.0) / 170.0 * 255.0, 0, 255).astype("uint8")
+        for tag_b2, rel_b2, ims_b2 in (
+            ("fig_lane", "figures/Fig1.pdf", [sA, sB]),
+            ("fig_whole_noisy", "figures/Fig1.pdf", [sA, np.clip(sA.astype(int) + np.random.default_rng(7).normal(0, 2, sA.shape), 0, 255).astype("uint8")]),
+            ("fig_whole_exact", "figures/Fig1.pdf", [sA, sA]),
+            ("wb_whole_exact", "raw/WB.pdf", [A_b, A_b]),
+            ("ms_lane", "Manuscript.pdf", [sA, sB]),
+            ("ms_whole_exact", "Manuscript.pdf", [A_b, A_b]),
+        ):
+            d_b2 = self.base / f"r3_b2_{tag_b2}"
+            (d_b2 / Path(rel_b2).parent).mkdir(parents=True, exist_ok=True)
+            doc_b2 = fitz.open()
+            for im_2 in ims_b2:
+                pg_2 = doc_b2.new_page()
+                buf_2 = io.BytesIO()
+                Image.fromarray(im_2).save(buf_2, "PNG")
+                pg_2.insert_image(fitz.Rect(40, 40, 400, 110), stream=buf_2.getvalue())
+            doc_b2.save(d_b2 / rel_b2)
+            doc_b2.close()
+            pf_2 = json.loads(self._run_tool("preflight", "--root", str(d_b2), "--run-id", f"r3-{tag_b2}", "--dpi", "100").stdout)
+            self.assertGreaterEqual(pf_2["scan_highlights"]["image_reuse_candidates"], 1, tag_b2)
+            f_2 = self.base / f"r3_{tag_b2}.json"
+            f_2.write_text(json.dumps({
+                "run_id": f"r3-{tag_b2}", "manifest_fingerprint": pf_2["manifest_fingerprint"], "manifest_revision": 0,
+                "audit_completed": True, "findings": [],
+                "coverage": [{"item": rel_b2, "source_files": rel_b2, "status": "已核查，未发现明确错误", "note": "ok"}],
+                "limitations": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            o_2 = json.loads(self._run_tool("export-report", "--findings", str(f_2), "--manifest", pf_2["manifest_path"], "--out-dir", pf_2["out_dir"], "--clean").stdout)
+            self.assertEqual(o_2["decision"], "FIX", tag_b2)
+            self.assertEqual(self._run_tool("unlock", "--run-id", f"r3-{tag_b2}", "--manifest", pf_2["manifest_path"], "--lock-token", pf_2["lock_token"]).returncode, 0)
+
+        # Composite WB+bar figure: exact-coordinate hit on dup AND 0 FP on unrelated control!
+        def _comp(w_im: Any, seed_c: int) -> Any:
+            rc = np.random.default_rng(seed_c)
+            cv_c = np.full((600, 900), 255, dtype="uint8")
+            cv_c[60:200, 60:780] = cv2.resize(w_im, (720, 140), interpolation=cv2.INTER_CUBIC)
+            for k in range(5):
+                hc = int(rc.uniform(60, 250))
+                cv_c[560 - hc : 560, 100 + k * 140 : 180 + k * 140] = 90 + k * 25
+            return cv_c
+
+        Image.fromarray(_comp(A_b, 1)).save(d_t / "comp_a.png")
+        Image.fromarray(_comp(B_dup, 2)).save(d_t / "comp_b_dup.png")
+        Image.fromarray(_comp(B_b, 3)).save(d_t / "comp_b_ctl.png")
+        res_comp_tp = pa._screen_package_images(
+            [
+                {"abs_path": str(d_t / "comp_a.png"), "rel_path": "figures/comp_a.png", "ext": ".png", "category": "figures"},
+                {"abs_path": str(d_t / "comp_b_dup.png"), "rel_path": "figures/comp_b_dup.png", "ext": ".png", "category": "figures"},
+            ],
+            d_t / "run_comp_tp",
+            {"files": [], "manifest_fingerprint": "x", "run_id": "r"},
+        )
+        self.assertEqual(res_comp_tp["candidate_count"], 1)
+        self.assertTrue(abs(res_comp_tp["candidates"][0]["bbox_a"][0] - 80) < 40 and abs(res_comp_tp["candidates"][0]["bbox_b"][0] - 320) < 40)
+        res_comp_fp = pa._screen_package_images(
+            [
+                {"abs_path": str(d_t / "comp_a.png"), "rel_path": "figures/comp_a.png", "ext": ".png", "category": "figures"},
+                {"abs_path": str(d_t / "comp_b_ctl.png"), "rel_path": "figures/comp_b_ctl.png", "ext": ".png", "category": "figures"},
+            ],
+            d_t / "run_comp_fp",
+            {"files": [], "manifest_fingerprint": "x", "run_id": "r"},
+        )
+        self.assertEqual(res_comp_fp["candidate_count"], 0)
+
+        # B4: Scientific restraint blocks category/original_value/misconduct/suggestion-only upgrade, allows disclaimer!
+        for bad_f in (
+            {"category": "图像造假", "verdict": "需原始数据核实", "description": "相似", "evidence": "e", "suggestion": "s"},
+            {"category": "WB", "verdict": "需原始数据核实", "description": "research misconduct", "evidence": "e", "suggestion": "s"},
+            {"category": "WB", "verdict": "确认错误", "description": "条带相似", "evidence": "IMG-01 残差 0.9", "suggestion": "请作者提供未裁剪原图"},
+        ):
+            errs_b4 = pa._validate_findings_payload(
+                {
+                    "run_id": "r1", "manifest_fingerprint": "fp", "manifest_revision": 0, "audit_completed": True,
+                    "coverage": [{"item": "WB", "source_files": "raw/WB.pdf", "status": "已核查，发现明确错误或不一致"}],
+                    "findings": [{"id": "B-01", "severity": "中", "verification_status": "verified", "location": "raw/WB.pdf IMG-01", "original_value": "x", **bad_f}],
+                },
+                is_partial=False, expected_run_id="r1", expected_manifest_fp="fp", manifest_revision=0,
+            )
+            self.assertTrue(len(errs_b4) > 0, f"expected restraint block for {bad_f}")
+        ok_disc = pa._validate_findings_payload(
+            {
+                "run_id": "r1", "manifest_fingerprint": "fp", "manifest_revision": 0, "audit_completed": True,
+                "coverage": [{"item": "WB", "source_files": "raw/WB.pdf", "status": "已核查，发现明确错误或不一致"}],
+                "findings": [{"id": "B-01", "severity": "中", "verdict": "需原始数据核实", "verification_status": "verified", "category": "WB", "location": "raw/WB.pdf IMG-01", "original_value": "x", "description": "条带相似，不作为造假结论", "evidence": "IMG-01 残差 0.9", "suggestion": "核对原片"}],
+            },
+            is_partial=False, expected_run_id="r1", expected_manifest_fp="fp", manifest_revision=0,
+        )
+        self.assertEqual(ok_disc, [])
+
+        # B5: classify_file recognizes WB.pdf / WB_uncropped.pdf / 原始蛋白印迹.pdf as western_blot_raw!
+        for wb_nm in ("raw/WB.pdf", "raw/WB_uncropped.pdf", "原始蛋白印迹.pdf"):
+            self.assertEqual(pa.classify_file(wb_nm), "western_blot_raw", wb_nm)
+
+        # P2: verify-bag catches tampered RO-Crate sha256 AND malformed source-manifest even without --root!
+        bd_rc = self.base / "r3_bag_rc_sha"
+        _sh.copytree(rel_dir, bd_rc)
+        rc_tam = json.loads((bd_rc / "ro-crate-metadata.json").read_text(encoding="utf-8"))
+        for ent_rc in rc_tam["@graph"]:
+            if ent_rc.get("@type") == "File":
+                ent_rc["sha256"] = "0" * 64
+                break
+        (bd_rc / "ro-crate-metadata.json").write_text(json.dumps(rc_tam, ensure_ascii=False, indent=2), encoding="utf-8")
+        _retag(bd_rc)
+        self.assertEqual(self._run_tool("verify-bag", "--release-dir", str(bd_rc)).returncode, 2)
+
+        bd_sm = self.base / "r3_bag_bad_src_mf"
+        _sh.copytree(rel_dir, bd_sm)
+        (bd_sm / "source-manifest-sha256.txt").write_text("NOT_A_VALID_SHA256_LINE\n", encoding="utf-8")
+        _retag(bd_sm)
+        self.assertEqual(self._run_tool("verify-bag", "--release-dir", str(bd_sm)).returncode, 2)
 
 
 if __name__ == "__main__":
