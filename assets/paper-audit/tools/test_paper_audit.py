@@ -4069,6 +4069,211 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         self.assertIn("type_of(res.error)", rhai_src)
         self.assertIn("inv.ok != true && type_of(inv.error)", rhai_src)
 
+    def test_visual_backbone_html_report_xss_bagit_and_draft_isolation(self) -> None:
+        """Interactive self-contained HTML visual report regression gates:
+        - Generates 核查可视化报告.html in out_dir and releases/<tag>/data/ with embedded offline previews (cited page + figure page + standalone image).
+        - Bidirectional finding <-> gallery page linking works for Chinese multi-page refs ('第1、2页').
+        - Supports both deterministic document_backbone synthesis and verifier-provided document_backbone.
+        - XSS & CSP hardening: hostile '</script><img onerror=...>' & '<!--' payloads cannot break out of JSON script block; zero innerHTML in JS.
+        - RFC 8493 BagIt & W3C RO-Crate 1.2 (text/html) pass verify-bag with zero leaked host absolute paths.
+        - --partial draft writes 核查可视化报告_阶段性草稿.html without overwriting official 核查可视化报告.html.
+        """
+        import fitz
+        import io
+        from PIL import Image
+
+        pkg = self.base / "vis_html_pkg"
+        pkg.mkdir()
+        pdf_fp = pkg / "Study_Design.pdf"
+        pdoc = fitz.open()
+        pg1 = pdoc.new_page()
+        pg1.insert_text((50, 50), "Core Proposal: 7-mutation backbone (NTD 5 + RBD 2, total 604 aa).")
+        pg2 = pdoc.new_page()
+        pg2.insert_text((50, 50), "Fig. 1 Phylogenetic tree and clade placement (n = 25).")
+        buf = io.BytesIO()
+        Image.new("RGB", (240, 160), color=(30, 120, 180)).save(buf, "PNG")
+        pg2.insert_image(fitz.Rect(50, 80, 320, 260), stream=buf.getvalue())
+        pdoc.save(pdf_fp)
+        pdoc.close()
+
+        # Also add a standalone source image
+        img_fp = pkg / "Fig2_extra.png"
+        Image.new("RGB", (200, 120), color=(180, 60, 40)).save(img_fp, "PNG")
+
+        pf = json.loads(self._run_tool("preflight", "--root", str(pkg), "--run-id", "vis-html-1", "--dpi", "100").stdout)
+        self.assertTrue(pf["ok"])
+
+        xss_probe = "</script><img src=x onerror=alert(1)><!-- evil --> A --> B\u2028mid\u2029end"
+        # Negative & disambiguation tests for _extract_finding_page_refs:
+        # 1) biomedical proteins & p-values MUST NOT be parsed as page numbers
+        fake_mf = [
+            {"rel_path": "Study_Design.pdf", "ext": ".pdf"},
+            {"rel_path": "table.docx", "ext": ".docx"},
+        ]
+        for neg_txt in ("p53 blot", "P21 expression", "p16 and p38 levels", "t(10)=2.1, p.05", "p 0.05 significant", "table.docx 第3页"):
+            self.assertEqual(pa._extract_finding_page_refs({"location": neg_txt}, fake_mf), [], f"False page match on {neg_txt!r}")
+        self.assertEqual(pa._extract_finding_page_refs({"location": "见p.2 与 Study_Design.pdf"}, fake_mf), [("Study_Design.pdf", 2)])
+        # 2) multi-PDF MUST NOT produce Cartesian cross-product, and substring s1.pdf MUST NOT match figs1.pdf
+        multi_mf = [
+            {"rel_path": "main.pdf", "ext": ".pdf"},
+            {"rel_path": "supp.pdf", "ext": ".pdf"},
+            {"rel_path": "s1.pdf", "ext": ".pdf"},
+            {"rel_path": "figs1.pdf", "ext": ".pdf"},
+        ]
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf p. 3; supp.pdf p. 7"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 7)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "figs1.pdf p. 2"}, multi_mf),
+            [("figs1.pdf", 2)],
+        )
+        # 3) 16-bit microscopy/blot image MUST be linear-stretched rather than clipped to solid white!
+        import numpy as _np
+        grad16 = _np.linspace(1000, 61000, 64 * 64, dtype=_np.uint16).reshape(64, 64)
+        im16_buf = io.BytesIO()
+        Image.fromarray(grad16).save(im16_buf, format="PNG")
+        uri16, w16, h16, _bl16, notes16 = pa._encode_preview_image_data_uri(im16_buf.getvalue(), ext_hint=".png")
+        self.assertTrue(uri16.startswith("data:image/jpeg;base64,"))
+        self.assertTrue(any("16-bit" in n for n in notes16), f"Expected 16-bit contrast-stretch notice: {notes16}")
+        import base64 as _b64
+        dec16 = _np.asarray(Image.open(io.BytesIO(_b64.b64decode(uri16.split(",", 1)[1]))).convert("L"))
+        self.assertLess(int(dec16.min()), 40, "16-bit preview clipped dark end!")
+        self.assertGreater(int(dec16.max()), 215, "16-bit preview clipped bright end!")
+        # _safe_inline_json handles NaN/Infinity & hostile HTML sequences as 100% strict RFC 8259 JSON!
+        strict_s = pa._safe_inline_json({"s": xss_probe, "nan": float("nan"), "inf": float("inf")})
+        self.assertNotIn("<", strict_s)
+        self.assertNotIn(">", strict_s)
+        parsed_strict = json.loads(strict_s)
+        self.assertEqual(parsed_strict["s"], xss_probe)
+        self.assertIsNone(parsed_strict["nan"])
+        self.assertIsNone(parsed_strict["inf"])
+
+        f_official = self.base / "vis_findings.json"
+        f_official.write_text(json.dumps({
+            "run_id": "vis-html-1",
+            "manifest_fingerprint": pf["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "title": f"Visual Test {xss_probe}",
+            "audit_completed": True,
+            "overall_conclusion": f"Summary {xss_probe}",
+            "document_backbone": {
+                "core_thesis": f"Core thesis with {xss_probe}",
+                "key_architecture": [
+                    {"label": "Backbone", "value": "604 aa construct", "status": "issue", "page_ref": "第1页", "linked_finding_ids": ["A-01"]},
+                ],
+                "key_chains": [
+                    {"title": "Construct length", "steps": ["SP 17", "NTD 336", "RBD 216"], "verdict_note": "Check HA_TM", "linked_finding_ids": ["A-01"]},
+                ],
+                "sections": [
+                    {"page_or_section": "第1页", "summary": "Core design", "linked_finding_ids": ["A-01"]},
+                ],
+            },
+            "findings": [
+                {
+                    "id": "A-01",
+                    "severity": "高",
+                    "verdict": "确认不一致",
+                    "verification_status": "verified",
+                    "category": "长度定义",
+                    "location": f"Study_Design.pdf，第1、2页 {xss_probe}",
+                    "original_value": f"604 aa {xss_probe}",
+                    "description": f"Mismatch {xss_probe}",
+                    "evidence": "17+336+7+216+5=581",
+                    "suggestion": "Clarify total length",
+                },
+            ],
+            "coverage": [
+                {"item": "Study_Design.pdf", "source_files": "Study_Design.pdf", "status": "已核查，发现明确错误或不一致", "note": "ok"},
+                {"item": "Fig2_extra.png", "source_files": "Fig2_extra.png", "status": "已核查，未发现明确错误", "note": "ok"},
+            ],
+            "passed_controls": ["25 sequences checked"],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        r_exp = self._run_tool("export-report", "--findings", str(f_official), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean")
+        self.assertEqual(r_exp.returncode, 0, r_exp.stdout + r_exp.stderr)
+        exp = json.loads(r_exp.stdout)
+        self.assertTrue(exp["ok"] and exp["published"])
+        html_fp = Path(exp["html_path"])
+        self.assertTrue(html_fp.is_file() and html_fp.name == "核查可视化报告.html")
+        self.assertIn("核查可视化报告.html", exp["summary_markdown"])
+        self.assertIn("文档核心主干：", exp["summary_markdown"])
+        self.assertGreaterEqual(exp["gallery_count"], 3)
+
+        html_txt = html_fp.read_text(encoding="utf-8")
+        self.assertIn("base-uri 'none'", html_txt)
+        self.assertIn("form-action 'none'", html_txt)
+        self.assertIn("script-src 'sha256-", html_txt)
+        self.assertNotIn("script-src 'unsafe-inline'", html_txt)
+        for bad_sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            self.assertNotIn(bad_sink, html_txt)
+        self.assertNotIn("</script><img src=x", html_txt, "Unescaped </script> XSS break-out detected!")
+        self.assertNotIn(str(self.base), html_txt, "Host absolute path leaked into portable HTML report!")
+
+        import base64 as _b64_csp, hashlib as _hl_csp, re as _re
+        # Verify exact CSP SHA-256 hash matches the <script>...</script> body byte-for-byte
+        m_js = _re.search(r"<script>(.*?)</script>", html_txt, _re.S)
+        self.assertIsNotNone(m_js)
+        js_body = m_js.group(1)
+        expected_digest = _b64_csp.b64encode(_hl_csp.sha256(js_body.encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"script-src 'sha256-{expected_digest}'", html_txt)
+        # Verify EVERY static getElementById("...") lookup in JS exists in the HTML shell!
+        shell_part = html_txt.split('<script id="audit-report-data"')[0]
+        shell_ids = set(_re.findall(r'\bid="([^"]+)"', shell_part)) | {"audit-report-data"}
+        js_refs = set(_re.findall(r'getElementById\(\s*["\']([^"\']+)["\']\s*\)', js_body))
+        self.assertTrue(len(js_refs) >= 20, f"Unexpectedly few getElementById lookups: {len(js_refs)}")
+        self.assertEqual(js_refs - shell_ids, set(), f"Missing DOM IDs referenced by JS: {js_refs - shell_ids}")
+
+        m_json = _re.search(r'<script id="audit-report-data" type="application/json">(.*?)</script>', html_txt, _re.S)
+        self.assertIsNotNone(m_json)
+        # Strict raw JSON parse with ZERO manual .replace() unescaping!
+        data = json.loads(m_json.group(1))
+        self.assertEqual(data["backbone"]["source"], "verifier")
+        self.assertIn(xss_probe, data["backbone"]["core_thesis"])
+        self.assertEqual(len(data["finding_to_gallery"].get("A-01", [])), 2, f"A-01 must link to both p.1 & p.2: {data['finding_to_gallery']}")
+        self.assertTrue(all(g["data_uri"].startswith("data:image/") for g in data["gallery"]))
+
+        # BagIt + RO-Crate 1.2 includes data/核查可视化报告.html as text/html and passes verify-bag!
+        rel_dir = Path(exp["release_dir"])
+        rc_obj = json.loads((rel_dir / "ro-crate-metadata.json").read_text(encoding="utf-8"))
+        html_ents = [e for e in rc_obj["@graph"] if isinstance(e, dict) and e.get("encodingFormat") == "text/html"]
+        self.assertEqual(len(html_ents), 1, f"RO-Crate must register HTML report as text/html: {rc_obj}")
+        r_vb = self._run_tool("verify-bag", "--release-dir", str(rel_dir), "--root", str(pkg))
+        self.assertEqual(r_vb.returncode, 0, r_vb.stdout)
+
+        # Partial draft writes 核查可视化报告_阶段性草稿.html and NEVER overwrites official 核查可视化报告.html!
+        official_bytes = html_fp.read_bytes()
+        rel_html_bytes = (rel_dir / "data" / "核查可视化报告.html").read_bytes()
+        r_part = self._run_tool("export-report", "--findings", str(f_official), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--partial", "--clean")
+        self.assertEqual(r_part.returncode, 0, r_part.stdout)
+        part_exp = json.loads(r_part.stdout)
+        draft_html = Path(part_exp["html_path"])
+        self.assertTrue(draft_html.is_file() and draft_html.name == "核查可视化报告_阶段性草稿.html")
+        self.assertEqual(html_fp.read_bytes(), official_bytes, "Partial export must NEVER overwrite official HTML report!")
+        self.assertEqual((rel_dir / "data" / "核查可视化报告.html").read_bytes(), rel_html_bytes)
+
+        # Deterministic backbone fallback when document_backbone is omitted
+        f_no_bb = self.base / "vis_no_bb.json"
+        no_bb_payload = json.loads(f_official.read_text(encoding="utf-8"))
+        no_bb_payload.pop("document_backbone", None)
+        f_no_bb.write_text(json.dumps(no_bb_payload, ensure_ascii=False), encoding="utf-8")
+        r_det = self._run_tool("export-report", "--findings", str(f_no_bb), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--partial", "--clean")
+        self.assertEqual(r_det.returncode, 0, r_det.stdout)
+        det_html = Path(json.loads(r_det.stdout)["html_path"]).read_text(encoding="utf-8")
+        det_data = json.loads(_re.search(r'<script id="audit-report-data" type="application/json">(.*?)</script>', det_html, _re.S).group(1))
+        self.assertEqual(det_data["backbone"]["source"], "deterministic")
+        self.assertTrue(det_data["backbone"]["core_thesis"])
+        self.assertGreaterEqual(len(det_data["backbone"]["sections"]), 2)
+
+        self.assertEqual(self._run_tool("unlock", "--run-id", "vis-html-1", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"]).returncode, 0)
+
+        # Static contract check on audit.rhai for document_backbone & html_path
+        rhai_src = (Path(__file__).resolve().parent.parent / "workflows" / "audit.rhai").read_text(encoding="utf-8")
+        self.assertIn('"document_backbone":', rhai_src)
+        self.assertIn('"html_path":', rhai_src)
+        self.assertIn("html_path:", rhai_src)
+
 
 if __name__ == "__main__":
     unittest.main()
