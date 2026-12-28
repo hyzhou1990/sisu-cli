@@ -3637,10 +3637,19 @@ def cmd_scan(args: argparse.Namespace) -> int:
     documents["logrank_p_mismatches_total"] = len(logrank_p_mismatches)
     documents["logrank_p_mismatches"] = logrank_p_mismatches[:20]
 
-    # Strictly opt-in online accession existence verification (OFF by default — ZERO network calls unless --online-verify!)
-    online_verification: dict[str, Any] = {"enabled": False, "checked_count": 0, "not_found_count": 0, "checked": [], "errors": []}
+    journal_precheck = _scan_journal_precheck(extracted_docs, entries, documents)
+
+    # Strictly opt-in online accession + DOI/PMID retraction verification (OFF by default — ZERO network calls unless --online-verify!)
+    online_verification: dict[str, Any] = {
+        "enabled": False,
+        "checked_count": 0,
+        "not_found_count": 0,
+        "retracted_count": 0,
+        "checked": [],
+        "errors": [],
+    }
     if bool(getattr(args, "online_verify", False)):
-        online_verification = _run_opt_in_online_accession_verify(documents, tabular)
+        online_verification = _run_opt_in_online_accession_verify(documents, tabular, journal_precheck=journal_precheck)
 
     # P0-5 & N-P0-2 FIX:
     # - Readable script syntax errors stay in code["syntax_errors"] (NEVER in read_errors).
@@ -3713,6 +3722,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         "tabular": tabular,
         "documents": documents,
         "code": code,
+        "journal_precheck": journal_precheck,
         "online_verification": online_verification,
     }
     scan_path = run_dir / "scan_summary.json"
@@ -3766,6 +3776,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
                     "logrank_p_mismatches": documents.get("logrank_p_mismatches_total", 0),
                     "accession_format_errors": documents.get("accession_format_errors_total", 0) + tabular.get("table_accession_errors_total", 0),
                     "online_accession_not_found": int(online_verification.get("not_found_count") or 0),
+                    "online_retracted_citations": int(online_verification.get("retracted_count") or 0),
+                    "citation_orphan_count": int(((journal_precheck.get("citations") or {}).get("orphan_citations_total")) or 0),
+                    "citation_uncited_count": int(((journal_precheck.get("citations") or {}).get("uncited_references_total")) or 0),
+                    "writing_placeholders": int(((journal_precheck.get("writing_hygiene") or {}).get("unresolved_placeholders_total")) or 0),
+                    "writing_data_not_shown": int(((journal_precheck.get("writing_hygiene") or {}).get("data_not_shown_total")) or 0),
                     "primer_iupac_errors": documents.get("primer_iupac_errors_total", 0) + tabular.get("table_primer_errors_total", 0),
                     "cell_line_watchlist_hits": documents.get("cell_line_watchlist_hits_total", 0) + tabular.get("table_cell_line_hits_total", 0),
                     "ole_limitations": len(documents["ole_limitations"]),
@@ -3781,11 +3796,327 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_opt_in_online_accession_verify(documents: dict[str, Any], tabular: dict[str, Any]) -> dict[str, Any]:
-    """Strictly opt-in (--online-verify) public registry existence check for valid-format GEO (GSE*) and ClinicalTrials (NCT*) IDs.
-    NEVER transmits manuscript prose, filenames, or unpublished data — sends ONLY the public accession ID string!
+def _clean_ascii_doi(raw_doi: str) -> str:
+    """Trim trailing punctuation & unbalanced closing brackets from an ASCII DOI string."""
+    s = str(raw_doi or "").strip().rstrip(".,;:'\"<>")
+    while s.endswith(")") and s.count(")") > s.count("("):
+        s = s[:-1].rstrip(".,;:'\"<>")
+    return s
+
+
+def _scan_journal_precheck(
+    extracted_docs: list[dict[str, Any]],
+    manifest_files: list[dict[str, Any]],
+    documents: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministic offline top-journal pre-submission scanner (Nature/Science/Cell SOTA, advisory_only=True):
+    1. Reference & citation integrity (strict ASCII DOIs, PMIDs, duplicate DOIs, numbered reference gaps / orphan / uncited refs).
+    2. 7-domain Reporting Summary readiness (word-boundary & case-aware acronym checks).
+    3. Scientific writing hygiene (case-sensitive placeholders, 'data not shown', bare 'representative' without n).
+    """
+    # Keep (file, main_text, extra_body_text) so DOCX tables are scanned as body text (never appended AFTER References!)
+    doc_records: list[tuple[str, str, str]] = []
+    for d in extracted_docs:
+        if not isinstance(d, dict):
+            continue
+        f_rel = str(d.get("file") or "")
+        dtype = str(d.get("type") or "")
+        extra_body = ""
+        if dtype == "pdf":
+            txt = "\n".join(str(pg.get("text") or "") for pg in (d.get("pages") or []) if isinstance(pg, dict))
+        elif dtype == "docx":
+            txt = str(d.get("paragraphs_text") or "")
+            extra_body = str(d.get("tables_text") or "")
+        elif dtype == "pptx":
+            txt = "\n".join(str(sl.get("text") or "") for sl in (d.get("slides") or []) if isinstance(sl, dict))
+        else:
+            txt = ""
+        if f_rel and (txt.strip() or extra_body.strip()):
+            doc_records.append((f_rel, txt, extra_body))
+
+    combined_text = "\n\n".join(f"{t}\n{eb}" if eb else t for _, t, eb in doc_records)
+
+    # 1. Reference & Citation Integrity
+    doi_files: dict[str, list[str]] = defaultdict(list)
+    possibly_truncated_dois: set[str] = set()
+    pmid_files: dict[str, list[str]] = defaultdict(list)
+    duplicate_dois: list[dict[str, Any]] = []
+    orphan_citations: list[dict[str, Any]] = []
+    uncited_references: list[dict[str, Any]] = []
+    numbering_gaps: list[dict[str, Any]] = []
+    orphan_total = 0
+    uncited_total = 0
+    checked_ref_lists = 0
+
+    # STRICT ASCII-ONLY DOI pattern with CJK-safe left boundary + stop before `;PMID:`/`PMCID` + rejoin hyphen-wrapped PDF DOIs!
+    L, R = r"(?<![A-Za-z0-9])", r"(?![A-Za-z0-9])"
+    doi_re = re.compile(r"(?<![A-Za-z0-9.])(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+?)(?=[;,.]?\s*(?:PMID|PMCID)(?![A-Za-z0-9])|[^-._;()/:A-Za-z0-9]|$)")
+    pmid_re = re.compile(rf"{L}(?i:PMID)\s*[:#]?\s*(\d{{6,9}}){R}")
+    ref_hdr_re = re.compile(r"(?m)^\s*(?:References|Bibliography|Literature\s+Cited|参考文献)\s*[:：]?\s*$", re.I)
+
+    def _rejoin_wrapped_dois(s: str) -> str:
+        return re.sub(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+-)\s*\n\s*([A-Za-z0-9])", r"\1\2", s)
+
+    for f_rel, txt, extra_body in doc_records:
+        full_doc_txt = _rejoin_wrapped_dois(f"{txt}\n{extra_body}" if extra_body else txt)
+        for m in doi_re.finditer(full_doc_txt):
+            doi_clean = _clean_ascii_doi(m.group(1))
+            if len(doi_clean) >= 8 and "/" in doi_clean and re.fullmatch(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", doi_clean):
+                dkey = doi_clean.lower()
+                if f_rel not in doi_files[dkey]:
+                    doi_files[dkey].append(f_rel)
+                # Flag DOIs ONLY when the next line starts with a DOI-like continuation run (handles punctuation/CJK after tail while rejecting ref labels & new IDs!)
+                nxt = re.match(r"[ \t]*\r?\n[ \t]*([^\r\n]+)", full_doc_txt[m.end() :])
+                line = nxt.group(1) if nxt else ""
+                is_ref_label = bool(re.match(r"[\[(]\d{1,3}[\])]|[1-9]\d{0,2}(?:[.)]\s+\S|、)", line))
+                is_new_id = bool(re.match(r"(?:https?://|doi\s*:|10\.\d{4,9}/|PMID|PMCID)", line, re.I))
+                run = re.match(r"[-._;()/:A-Za-z0-9]+", line)
+                if run and not is_ref_label and not is_new_id and re.search(r"\d", run.group(0)):
+                    possibly_truncated_dois.add(dkey)
+        for m in pmid_re.finditer(full_doc_txt):
+            pm = m.group(1)
+            if f_rel not in pmid_files[pm]:
+                pmid_files[pm].append(f_rel)
+
+        # Use the LAST matching References heading (avoids a Table-of-Contents entry cutting the body short!)
+        ref_matches = list(ref_hdr_re.finditer(txt))
+        m_ref = ref_matches[-1] if ref_matches else None
+        if m_ref:
+            body_txt = f"{txt[: m_ref.start()]}\n{extra_body}" if extra_body else txt[: m_ref.start()]
+            ref_txt = _rejoin_wrapped_dois(txt[m_ref.end() :])
+            # Check duplicate DOIs strictly inside the References section
+            ref_doi_counts: Counter[str] = Counter()
+            for m_rd in doi_re.finditer(ref_txt):
+                dc = _clean_ascii_doi(m_rd.group(1)).lower()
+                if len(dc) >= 8 and "/" in dc and re.fullmatch(r"10\.\d{4,9}/[-._;()/:a-z0-9]+", dc):
+                    ref_doi_counts[dc] += 1
+            for dc, cnt in sorted(ref_doi_counts.items()):
+                if cnt > 1:
+                    duplicate_dois.append({"file": f_rel, "doi": dc, "count": cnt})
+
+            # Parse numbered reference entries `[1] ...` or `1. ...`
+            ref_nums: list[int] = []
+            for ln in ref_txt.splitlines():
+                m_rn = re.match(r"^\s*(?:\[(\d{1,3})\]|(\d{1,3})[\.\)])\s+\S", ln)
+                if m_rn:
+                    num = int(m_rn.group(1) or m_rn.group(2))
+                    if 1 <= num <= 500:
+                        ref_nums.append(num)
+            ref_set = set(ref_nums)
+            # Only audit numbered citations when an explicit >=3-entry reference list starts near 1
+            if len(ref_set) >= 3 and min(ref_set) <= 2:
+                checked_ref_lists += 1
+                max_ref = max(ref_set)
+                gaps = [k for k in range(1, max_ref + 1) if k not in ref_set]
+                if gaps:
+                    numbering_gaps.append({"file": f_rel, "missing_numbers": gaps[:20], "total_missing": len(gaps), "max_ref": max_ref})
+                # Scan bracketed numeric citations in body `[1]`, `[2-4]`, `[1, 3, 5]`, skipping `95% CI [12, 45]` intervals!
+                cited_set: set[int] = set()
+                for m_c in re.finditer(r"\[(\s*\d{1,3}(?:\s*(?:[-–—,，])\s*\d{1,3})*\s*)\]", body_txt):
+                    prefix_ctx = body_txt[max(0, m_c.start() - 24) : m_c.start()]
+                    if re.search(r"(?:\bCI\b|\bIQR\b|interval|range|quantile|percentile|置信区间|范围)\s*[:：=]?\s*$", prefix_ctx, re.I):
+                        continue
+                    spec = m_c.group(1)
+                    for tok in re.split(r"\s*[,，]\s*", spec.strip()):
+                        rm = re.match(r"^(\d{1,3})\s*[-–—]\s*(\d{1,3})$", tok.strip())
+                        if rm:
+                            a, b = int(rm.group(1)), int(rm.group(2))
+                            if 1 <= a <= b <= max_ref + 50 and (b - a) <= 30:
+                                cited_set.update(range(a, b + 1))
+                        elif re.match(r"^\d{1,3}$", tok.strip()):
+                            n = int(tok.strip())
+                            if 1 <= n <= max_ref + 50:
+                                cited_set.add(n)
+                if cited_set:
+                    orphans = sorted(n for n in cited_set if n not in ref_set)
+                    uncited = sorted(n for n in ref_set if n not in cited_set)
+                    if orphans:
+                        orphan_total += len(orphans)
+                        orphan_citations.append({"file": f_rel, "cited_missing": orphans[:20], "total_missing": len(orphans), "ref_count": len(ref_set)})
+                    if uncited:
+                        uncited_total += len(uncited)
+                        uncited_references.append({"file": f_rel, "uncited_numbers": uncited[:20], "total_uncited": len(uncited), "ref_count": len(ref_set)})
+
+    # 2. Nature / Science / Cell 7-Domain Reporting Summary Readiness
+    # ASCII token boundaries `L`/`R` work seamlessly adjacent to Chinese characters (`经IRB批准`, `采用FDR校正`, `存放于GSE998877数据库`)
+    # while keeping acronyms case-sensitive (`IRB`, `IACUC`, `FDR`, `NCT`, `GSE`) and prose phrases case-insensitive (`(?i:...)`)!
+    has_code_files = any(str(e.get("category") or "") == "code" for e in manifest_files)
+    has_source_data_files = any(str(e.get("category") or "") in ("source_data", "raw_data") for e in manifest_files)
+    domain_specs: list[tuple[str, str, list[tuple[str, str]], str]] = [
+        (
+            "sample_size_replicates",
+            "样本量与重复定义 (n / Replicates)",
+            [
+                (rf"{L}(?i:n)\s*=\s*\d+", "n=..."),
+                (rf"(?i:{L}(?:biological\s+replicates?|technical\s+replicates?|independent\s+experiments?){R})|生物(?:学)?重复|技术重复|独立实验", "重复类型说明"),
+            ],
+            "顶刊要求明确区分生物重复与技术重复，并在图注/正文中标注精确样本量 n。",
+        ),
+        (
+            "statistical_rigor",
+            "统计检验与多重校正",
+            [
+                (rf"{L}ANOVA{R}|(?i:{L}(?:t[-\s]?tests?|Mann-?Whitney|Wilcoxon|Kruskal-?Wallis|Fisher(?:'s)?\s+exact|chi-?square|log-?rank|Cox\s+proportional){R})|方差分析|(?i:t)\s*检验|秩和检验|卡方检验", "具体检验方法"),
+                (rf"{L}FDR{R}|(?i:{L}(?:two-?sided|two-?tailed|one-?sided|one-?tailed|Bonferroni|Benjamini-?Hochberg|Tukey(?:'s)?|Holm(?:-?Bonferroni|-?Šidák|-?Sidak)?){R})|双侧|单侧|多重(?:检验|比较)校正", "单双侧/多重校正"),
+            ],
+            "建议注明具体检验名称、单/双侧设定、多重比较校正方法及精确 P 值。",
+        ),
+        (
+            "ethics_compliance",
+            "伦理审批与临床注册",
+            [
+                (rf"{L}(?:IRB|IACUC){R}|(?i:{L}(?:institutional\s+review\s+board|ethics?\s+committee|ethical\s+approval|Declaration\s+of\s+Helsinki|informed\s+consent){R})|伦理(?:委员会|审批|批件)|知情同意", "伦理审批"),
+                (rf"{L}(?:NCT\d{{8}}|ChiCTR\d+|ISRCTN\d+){R}|(?i:{L}protocol\s+(?:no\.?|number|id){R})|批件号|临床试验注册", "注册/批件编号"),
+            ],
+            "涉及人/动物样本的研究需披露伦理审批机构及批件编号（临床研究需注册号）。",
+        ),
+        (
+            "bias_controls",
+            "随机化、盲法与排除标准",
+            [
+                (rf"(?i:{L}(?:randomiz(?:ed|ation)|randomly\s+assign(?:ed)?){R})|随机分组|随机化", "随机化"),
+                (rf"(?i:{L}(?:blind(?:ed|ing)|double-?blind(?:ed)?|single-?blind(?:ed)?){R})|盲法|双盲|单盲", "盲法"),
+                (rf"(?i:{L}(?:exclusion\s+criteri(?:a|on)|excluded\s+from){R})|纳入.{{0,6}}排除标准|排除标准", "排除标准"),
+            ],
+            "Reporting Summary 要求明确说明样本分配是否随机、评估是否设盲及数据排除准则。",
+        ),
+        (
+            "data_availability",
+            "数据可用性与公共库沉积",
+            [
+                (rf"(?i:{L}(?:Data\s+Availability|Source\s+Data){R})|数据可用性|原始数据(?:已)?(?:上传|存放在)", "数据可用性声明"),
+                (rf"{L}(?:GSE\d{{1,7}}|PRJNA\d+|SRP\d+|PXD\d+|NGDC|GSA){R}|(?i:{L}(?:Zenodo|Figshare|Dryad){R})", "公共库编号/仓储"),
+            ],
+            "Nature/Cell 要求独立 Data Availability 声明，明确 Source Data 或公共数据库登录号。",
+        ),
+        (
+            "code_availability",
+            "代码可用性与复现仓库",
+            [
+                (rf"(?i:{L}(?:Code\s+Availability|custom\s+code){R})|代码可用性|分析脚本", "代码可用性声明"),
+                (rf"(?i:{L}(?:github\.com|gitlab\.com|zenodo\.org|bitbucket\.org|Code\s+Ocean){R})", "代码托管仓库"),
+            ],
+            "使用自定义分析脚本时需在 Code Availability 中提供可访问仓库及版本号/DOI。",
+        ),
+        (
+            "coi_funding",
+            "利益冲突与基金资助",
+            [
+                (rf"(?i:{L}(?:Competing\s+Interests?|Conflicts?\s+of\s+Interest|Declaration\s+of\s+Interests?){R})|利益冲突", "利益冲突声明"),
+                (rf"(?i:{L}Funding\s*[:：]|{L}(?:Grants?\s+(?:No\.?|number)|(?:supported|funded)\s+by\s+(?:the\s+)?(?:National|NIH|NSF|NSFC|ERC|Wellcome|Grants?|Foundation|Ministry|Program|Department|Natural\s+Science)){R})|基金资助|资助项目", "基金资助声明"),
+            ],
+            "投稿必备 Competing Interests 与 Funding 声明。",
+        ),
+    ]
+
+    reporting_items: list[dict[str, Any]] = []
+    for dom_id, dom_label, checks, guidance in domain_specs:
+        matched: list[str] = []
+        for pat, tag in checks:
+            if combined_text and re.search(pat, combined_text):
+                matched.append(tag)
+        if dom_id == "data_availability" and has_source_data_files and "随包 Source/Raw Data" not in matched:
+            matched.append("随包 Source/Raw Data")
+        if dom_id == "code_availability" and has_code_files and "随包分析脚本" not in matched:
+            matched.append("随包分析脚本")
+        if len(matched) >= len(checks):
+            status = "disclosed"
+        elif matched:
+            status = "partial"
+        else:
+            status = "not_detected"
+        reporting_items.append(
+            {
+                "id": dom_id,
+                "label": dom_label,
+                "status": status,
+                "matched_terms": matched,
+                "guidance": guidance,
+            }
+        )
+
+    # 3. Scientific Writing & Pre-Submission Hygiene (CJK-safe ASCII boundaries + case-sensitive TODO/TBD/FIXME!)
+    placeholders: list[dict[str, Any]] = []
+    data_not_shown: list[dict[str, Any]] = []
+    rep_without_n: list[dict[str, Any]] = []
+
+    ph_re = re.compile(
+        rf"(?:{L}(?:TODO|TBD|FIXME){R}|Error!\s*Reference\s+source\s+not\s+found|{L}(?:Figure|Fig\.?|Table|Ref\.?)\s*\?|待补充|见(?:图|表)\s*[Xx？?])"
+    )
+    dns_re = re.compile(r"(?:\bdata\s+not\s+shown\b|\bunpublished\s+(?:data|observations?)\b|结果未展示|数据未示出)", re.I)
+    rep_re = re.compile(
+        r"(?:\brepresentative\s+(?:images?|blots?|western\s+blots?|micrographs?|fields?|stain(?:ing)?|data)\b|代表性(?:图片|图像|条带|显微图|视野))",
+        re.I,
+    )
+    n_hint_re = re.compile(r"(?:(?<![A-Za-z])n\s*=\s*\d+|\breplicates?\b|\bindependent\b|次独立|重复)", re.I)
+
+    for f_rel, txt, extra_body in doc_records:
+        full_doc_txt = f"{txt}\n{extra_body}" if extra_body else txt
+        for m in ph_re.finditer(full_doc_txt):
+            if len(placeholders) >= 20:
+                break
+            s0 = max(0, m.start() - 35)
+            s1 = min(len(full_doc_txt), m.end() + 45)
+            placeholders.append({"file": f_rel, "token": m.group(0), "snippet": re.sub(r"\s+", " ", full_doc_txt[s0:s1]).strip()})
+        for m in dns_re.finditer(full_doc_txt):
+            if len(data_not_shown) >= 15:
+                break
+            s0 = max(0, m.start() - 40)
+            s1 = min(len(full_doc_txt), m.end() + 40)
+            data_not_shown.append({"file": f_rel, "token": m.group(0), "snippet": re.sub(r"\s+", " ", full_doc_txt[s0:s1]).strip()})
+        for sent in re.split(r"(?<=[。！？.!?])\s+|\n+", full_doc_txt):
+            if len(rep_without_n) >= 15:
+                break
+            sent_s = sent.strip()
+            if len(sent_s) < 8 or len(sent_s) > 450:
+                continue
+            if rep_re.search(sent_s) and not n_hint_re.search(sent_s):
+                rep_without_n.append({"file": f_rel, "snippet": sent_s[:180]})
+
+    return {
+        "advisory_only": True,
+        "scanned_documents": len(doc_records),
+        "citations": {
+            "doi_count": len(doi_files),
+            "pmid_count": len(pmid_files),
+            "dois": sorted(doi_files.keys())[:40],
+            "possibly_truncated_dois": sorted(possibly_truncated_dois)[:40],
+            "pmids": sorted(pmid_files.keys())[:40],
+            "doi_files": {k: doi_files[k] for k in sorted(doi_files.keys())[:40]},
+            "pmid_files": {k: pmid_files[k] for k in sorted(pmid_files.keys())[:40]},
+            "checked_reference_lists": checked_ref_lists,
+            "duplicate_dois": duplicate_dois[:20],
+            "numbering_gaps": numbering_gaps[:10],
+            "orphan_citations_total": orphan_total,
+            "orphan_citations": orphan_citations[:10],
+            "uncited_references_total": uncited_total,
+            "uncited_references": uncited_references[:10],
+        },
+        "reporting_summary": reporting_items,
+        "writing_hygiene": {
+            "unresolved_placeholders_total": len(placeholders),
+            "unresolved_placeholders": placeholders,
+            "data_not_shown_total": len(data_not_shown),
+            "data_not_shown": data_not_shown,
+            "representative_without_n_total": len(rep_without_n),
+            "representative_without_n": rep_without_n,
+        },
+    }
+
+
+def _run_opt_in_online_accession_verify(
+    documents: dict[str, Any],
+    tabular: dict[str, Any],
+    *,
+    journal_precheck: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strictly opt-in (--online-verify) public registry existence & retraction check for:
+    - GEO (GSE*) & ClinicalTrials (NCT*) accessions
+    - Public DOIs (Crossref existence + retraction check) & PMIDs (NCBI PubMed existence + Retracted Publication check)
+    NEVER transmits manuscript prose, filenames, or unpublished data — sends ONLY the public identifier string!
     """
     import urllib.error
+    import urllib.parse
     import urllib.request
 
     checked: list[dict[str, Any]] = []
@@ -3891,19 +4222,152 @@ def _run_opt_in_online_accession_verify(documents: dict[str, Any], tabular: dict
         except Exception as exc:
             errors.append(f"ClinicalTrials {nct}: {exc}")
 
-    not_found_count = sum(1 for c in checked if not c.get("exists"))
+    # Opt-in DOI existence & retraction check via Crossref public API (max 10 unique strict ASCII DOIs)
+    # Per Crossref Retraction Watch docs: retracted papers carry `updated-by` (NEVER `update-to`, which sits on the notice itself!).
+    # On Crossref 404, verify Registration Agency via doi.org/doiRA/ so DataCite (Zenodo/Dryad/Figshare) DOIs are NOT flagged as not_found!
+    cit_info = (journal_precheck or {}).get("citations") or {}
+    doi_map: dict[str, list[str]] = cit_info.get("doi_files") or {}
+    trunc_doi_set: set[str] = {str(x).lower() for x in (cit_info.get("possibly_truncated_dois") or [])}
+    pmid_map: dict[str, list[str]] = cit_info.get("pmid_files") or {}
     max_per_kind = 10
+    retraction_types = {"retraction", "withdrawal", "partial_retraction", "removal"}
+    ascii_doi_strict = re.compile(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+")
+
+    for doi in sorted(doi_map)[:max_per_kind]:
+        if not ascii_doi_strict.fullmatch(doi):
+            continue
+        try:
+            url = f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='')}"
+            req = urllib.request.Request(url, headers={"User-Agent": "SiSu-PaperAudit/3.2 (mailto:audit@sisu-cli.local)"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                cr = json.loads(resp.read().decode("utf-8", errors="replace"))
+            msg = cr.get("message") or {}
+            rel = msg.get("relation") or {}
+            upd_by = msg.get("updated-by") or []
+            upd_types = {
+                str(u.get("type") or "").strip().lower()
+                for u in upd_by
+                if isinstance(u, dict) and u.get("type")
+            }
+            is_ret = bool(rel.get("is-retracted-by") or upd_types.intersection(retraction_types))
+            has_eoc = ("expression_of_concern" in upd_types) or ("expression-of-concern" in upd_types)
+            st_val = "retracted" if is_ret else ("expression_of_concern" if has_eoc else "found")
+            checked.append(
+                {
+                    "kind": "DOI",
+                    "id": doi,
+                    "exists": True,
+                    "retracted": is_ret,
+                    "status": st_val,
+                    "files": sorted(doi_map.get(doi) or []),
+                }
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                # Check DOI Registration Agency so valid DataCite/Zenodo/Dryad DOIs are NOT misreported as fabricated!
+                # If doiRA lookup itself fails/times out, record an error (NEVER falsely claim not_found!).
+                try:
+                    ra_url = f"https://doi.org/doiRA/{urllib.parse.quote(doi, safe='')}"
+                    ra_req = urllib.request.Request(ra_url, headers={"User-Agent": "SiSu-PaperAudit/3.2"})
+                    with urllib.request.urlopen(ra_req, timeout=5) as ra_resp:
+                        ra_json = json.loads(ra_resp.read().decode("utf-8", errors="replace"))
+                except Exception as ra_exc:
+                    errors.append(f"DOI {doi}: Crossref 404 and doiRA lookup failed ({ra_exc})")
+                    continue
+                ra_name = ""
+                ra_status = ""
+                if isinstance(ra_json, list) and ra_json and isinstance(ra_json[0], dict):
+                    ra_name = str(ra_json[0].get("RA") or "").strip()
+                    ra_status = str(ra_json[0].get("status") or "").strip()
+                if ra_name and ra_name.lower() != "crossref":
+                    checked.append(
+                        {
+                            "kind": "DOI",
+                            "id": doi,
+                            "exists": True,
+                            "retracted": False,
+                            "status": "non_crossref_ra",
+                            "ra": ra_name,
+                            "note": f"注册机构为 {ra_name}（非 Crossref），存在性已确认，撤稿状态未通过 Crossref 核验",
+                            "files": sorted(doi_map.get(doi) or []),
+                        }
+                    )
+                elif "does not exist" in ra_status.lower():
+                    if doi.lower() in trunc_doi_set:
+                        checked.append(
+                            {
+                                "kind": "DOI",
+                                "id": doi,
+                                "exists": None,
+                                "retracted": False,
+                                "status": "possibly_truncated",
+                                "note": "该 DOI 位于折行处可能被断行截断，未计入不存在，请对照原文核实完整 DOI",
+                                "files": sorted(doi_map.get(doi) or []),
+                            }
+                        )
+                    else:
+                        checked.append(
+                            {
+                                "kind": "DOI",
+                                "id": doi,
+                                "exists": False,
+                                "retracted": False,
+                                "status": "not_found",
+                                "http_status": 404,
+                                "files": sorted(doi_map.get(doi) or []),
+                            }
+                        )
+                else:
+                    errors.append(f"DOI {doi}: Crossref 404 with inconclusive doiRA response ({ra_name or ra_status or 'empty'})")
+            else:
+                errors.append(f"DOI {doi}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"DOI {doi}: {exc}")
+
+    # Opt-in PMID existence & Retracted Publication check via NCBI PubMed esummary (max 10 unique PMIDs)
+    for pmid in sorted(pmid_map)[:max_per_kind]:
+        try:
+            url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id={pmid}&retmode=json"
+            req = urllib.request.Request(url, headers={"User-Agent": "SiSu-PaperAudit/3.2"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                pm_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            rec = ((pm_data.get("result") or {}).get(pmid)) or {}
+            exists = bool(isinstance(rec, dict) and rec.get("uid") and not rec.get("error"))
+            pubtypes = [str(pt).lower() for pt in (rec.get("pubtype") or [])] if isinstance(rec, dict) else []
+            is_ret = any("retracted publication" in pt for pt in pubtypes)
+            checked.append(
+                {
+                    "kind": "PMID",
+                    "id": pmid,
+                    "exists": exists,
+                    "retracted": is_ret,
+                    "status": "retracted" if is_ret else ("found" if exists else "not_found"),
+                    "files": sorted(pmid_map.get(pmid) or []),
+                }
+            )
+        except Exception as exc:
+            errors.append(f"PMID {pmid}: {exc}")
+
+    not_found_count = sum(1 for c in checked if c.get("exists") is False)
+    retracted_count = sum(1 for c in checked if c.get("retracted"))
     trunc_parts: list[str] = []
     if len(gse_files) > max_per_kind:
         trunc_parts.append(f"GEO 共 {len(gse_files)} 个仅核验前 {max_per_kind} 个")
     if len(nct_files) > max_per_kind:
         trunc_parts.append(f"ClinicalTrials 共 {len(nct_files)} 个仅核验前 {max_per_kind} 个")
+    if len(doi_map) > max_per_kind:
+        trunc_parts.append(f"DOI 共 {len(doi_map)} 个仅核验前 {max_per_kind} 个")
+    if len(pmid_map) > max_per_kind:
+        trunc_parts.append(f"PMID 共 {len(pmid_map)} 个仅核验前 {max_per_kind} 个")
     return {
         "enabled": True,
         "checked_count": len(checked),
         "not_found_count": not_found_count,
+        "retracted_count": retracted_count,
         "total_gse": len(gse_files),
         "total_nct": len(nct_files),
+        "total_doi": len(doi_map),
+        "total_pmid": len(pmid_map),
         "truncated": bool(trunc_parts),
         "truncation_reason": "；".join(trunc_parts),
         "checked": checked,
@@ -8163,12 +8627,18 @@ def _extract_finding_page_refs(
             )
             for m_idx, (m_s, m_e, rp, is_pdf) in enumerate(mentions):
                 if pos_e <= m_s <= pos_e + 8 and re.fullmatch(r"\s*[（(\[【]\s*", txt[pos_e:m_s]):
-                    m_close = re.match(r"([^）)\]】]{0,20})[）)\]】]", txt[m_e:])
+                    m_close = re.match(r"([^）)\]】]{0,60})[）)\]】]", txt[m_e:])
                     if m_close:
                         close_pos = m_e + m_close.end()
                         trail = m_close.group(1)
                         has_inner_span = any(m_e <= sp[0] < close_pos for sp in spans)
-                        has_inner_page_tok = bool(re.search(r"(?:第\s*[1-9]|(?<![A-Za-z0-9])pp?\.?\s*[1-9]|pages?\s+[1-9])", trail, re.I))
+                        has_inner_page_tok = bool(
+                            re.search(
+                                r"(?:第\s*[1-9]\d{0,3}(?:\s*[、,，\-–—至]\s*[1-9]\d{0,3})*\s*页|(?<![A-Za-z0-9])pp?\.?\s*[1-9]|pages?\s+[1-9])",
+                                trail,
+                                re.I,
+                            )
+                        )
                         if has_inner_span or has_inner_page_tok:
                             continue
                         if trail.strip() and has_same_clause_preceding:
@@ -9163,6 +9633,8 @@ def _build_visual_html_report(
         "finding_to_gallery": finding_to_gallery,
         "findings": bundle.get("findings") or [],
         "initial_responses": initial_responses,
+        "journal_precheck": bundle.get("journal_precheck") or {},
+        "online_verification": bundle.get("online_verification") or {},
         "passed_controls": [str(x) for x in (bundle.get("passed_controls") or [])],
         "retracted_notes": [str(x) for x in (bundle.get("retracted_notes") or [])],
         "limitations": [str(x) for x in (bundle.get("limitations") or [])],
@@ -9878,6 +10350,91 @@ def _build_visual_html_report(
   (DATA.limitations || []).forEach(x => covLines.push("[局限性] " + x));
   covGrid.appendChild(makeListPanel("📋 核查覆盖范围与局限性", covLines, true));
   covGrid.appendChild(makeListPanel("↩️ 复核撤回与合并记录", DATA.retracted_notes || [], false));
+
+  // Top-Journal Pre-Submission Panel: Reporting Summary + Citation/Retraction + Writing Hygiene
+  const jp = DATA.journal_precheck || {};
+  const ov = DATA.online_verification || {};
+  const repItems = Array.isArray(jp.reporting_summary) ? jp.reporting_summary : [];
+  if (repItems.length || jp.citations || jp.writing_hygiene) {
+    const jpPanel = el("details", { class: "panel", id: "journal-precheck-panel" });
+    jpPanel.setAttribute("open", "open");
+    const jpSum = el("summary");
+    jpSum.appendChild(el("span", null, "📰 顶刊投稿预检（Reporting Summary · 引文 · 写作规范）"));
+    const disclosedCnt = repItems.filter(r => r.status === "disclosed").length;
+    jpSum.appendChild(el("span", { class: "badge badge-info" }, disclosedCnt + " / " + repItems.length + " 项完整披露"));
+    jpPanel.appendChild(jpSum);
+
+    if (repItems.length) {
+      const rsWrap = el("div", { style: "margin-top:10px;display:flex;flex-direction:column;gap:6px" });
+      repItems.forEach(r => {
+        const row = el("div", { style: "display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-alt);font-size:12.5px" });
+        const left = el("div");
+        left.appendChild(el("strong", null, r.label || r.id));
+        const terms = Array.isArray(r.matched_terms) && r.matched_terms.length ? ("命中：" + r.matched_terms.join("、")) : (r.guidance || "未检出相关声明");
+        left.appendChild(el("div", { style: "font-size:11.5px;color:#64748b;margin-top:2px" }, terms));
+        row.appendChild(left);
+        const bTxt = r.status === "disclosed" ? "已披露" : r.status === "partial" ? "部分披露" : "未检出";
+        const bCls = r.status === "disclosed" ? "badge-go" : r.status === "partial" ? "badge-fix" : "badge-muted";
+        row.appendChild(el("span", { class: "badge " + bCls }, bTxt));
+        rsWrap.appendChild(row);
+      });
+      jpPanel.appendChild(rsWrap);
+    }
+
+    const cit = jp.citations || {};
+    const hyg = jp.writing_hygiene || {};
+    const advLines = [];
+    if (cit.doi_count || cit.pmid_count || cit.checked_reference_lists) {
+      advLines.push("引文识别：DOI " + (cit.doi_count || 0) + " 个、PMID " + (cit.pmid_count || 0) + " 个，编号文献表 " + (cit.checked_reference_lists || 0) + " 份");
+    }
+    if (ov.enabled) {
+      const ovChecked = Array.isArray(ov.checked) ? ov.checked : [];
+      const ovErrors = Array.isArray(ov.errors) ? ov.errors : [];
+      const ovNotFound = ovChecked.filter(c => c && c.exists === false);
+      const ovNonCr = ovChecked.filter(c => c && c.status === "non_crossref_ra");
+      const ovEoc = ovChecked.filter(c => c && c.status === "expression_of_concern");
+      const totalIds = (ov.total_gse || 0) + (ov.total_nct || 0) + (ov.total_doi || 0) + (ov.total_pmid || 0);
+      advLines.push(
+        "在线核验汇总：已核验 " + (ov.checked_count || ovChecked.length) + " / " + (totalIds || ovChecked.length) +
+        " 项（撤稿 " + (ov.retracted_count || 0) + "、未找到 " + (ov.not_found_count || ovNotFound.length) +
+        "、非 Crossref 注册机构 " + ovNonCr.length + "、请求错误 " + ovErrors.length + "）"
+      );
+      if (ov.retracted_count > 0) {
+        const retIds = ovChecked.filter(c => c && c.retracted).map(c => c.kind + ":" + c.id);
+        advLines.push("【撤稿警报】在线核验命中 " + ov.retracted_count + " 篇已撤稿文献：" + retIds.join("、"));
+      }
+      if (ovEoc.length) {
+        advLines.push("【关注声明】命中 Expression of Concern：" + ovEoc.map(c => c.kind + ":" + c.id).join("、"));
+      }
+      if (ovNotFound.length) {
+        advLines.push("[在线未检出] 以下编号在公共库未找到：" + ovNotFound.map(c => c.kind + ":" + c.id).join("、"));
+      }
+      if (ovNonCr.length) {
+        advLines.push("[非 Crossref DOI] 已确认存在但未走 Crossref 撤稿核验：" + ovNonCr.map(c => c.id + "(" + (c.ra || "其他RA") + ")").join("、"));
+      }
+      const ovTruncDoi = ovChecked.filter(c => c && c.status === "possibly_truncated");
+      if (ovTruncDoi.length) {
+        advLines.push("[疑似折行截断 DOI] 需对照原文核实完整 DOI：" + ovTruncDoi.map(c => c.id).join("、"));
+      }
+      if (ov.truncated && ov.truncation_reason) {
+        advLines.push("[在线核验上限截断] " + ov.truncation_reason);
+      }
+      ovErrors.slice(0, 5).forEach(er => advLines.push("[在线核验请求失败] " + String(er)));
+    }
+    (cit.orphan_citations || []).forEach(x => advLines.push("[引文缺失] " + x.file + " 正文引用了文献表之外的编号：" + (x.cited_missing || []).join(", ")));
+    (cit.uncited_references || []).forEach(x => advLines.push("[未被引文献] " + x.file + " 参考文献表存在正文未引用条目：" + (x.uncited_numbers || []).join(", ")));
+    (cit.numbering_gaps || []).forEach(x => advLines.push("[文献跳号] " + x.file + " 参考文献编号缺失：" + (x.missing_numbers || []).join(", ")));
+    (cit.duplicate_dois || []).forEach(x => advLines.push("[重复 DOI] " + x.file + " 文献表重复出现 DOI：" + x.doi + "（" + x.count + " 次）"));
+    (hyg.unresolved_placeholders || []).slice(0, 6).forEach(x => advLines.push("[草稿占位符] " + x.file + "（" + x.token + "）：" + x.snippet));
+    (hyg.data_not_shown || []).slice(0, 5).forEach(x => advLines.push("[未展示数据] " + x.file + "（" + x.token + "）：" + x.snippet));
+    (hyg.representative_without_n || []).slice(0, 5).forEach(x => advLines.push("[代表性图片缺 n] " + x.file + "：" + x.snippet));
+    if (advLines.length) {
+      const ul = el("ul", { class: "clean-list" });
+      advLines.forEach(ln => ul.appendChild(el("li", null, ln)));
+      jpPanel.appendChild(ul);
+    }
+    covGrid.appendChild(jpPanel);
+  }
 
   // SHA-256 manifest panel
   const mfPanel = el("details", { class: "panel" });
@@ -11856,6 +12413,19 @@ def cmd_export_report(args: argparse.Namespace) -> int:
     except ValueError:
         portable_manifest_ref = f"runs/{run_id}/manifest.json"
 
+    scan_journal_precheck: dict[str, Any] = {}
+    scan_online_verify: dict[str, Any] = {}
+    scan_fp_for_export = run_dir / "scan_summary.json"
+    if scan_fp_for_export.is_file() and not scan_fp_for_export.is_symlink():
+        try:
+            sc_obj = json.loads(scan_fp_for_export.read_text(encoding="utf-8"))
+            if isinstance(sc_obj.get("journal_precheck"), dict):
+                scan_journal_precheck = sc_obj["journal_precheck"]
+            if isinstance(sc_obj.get("online_verification"), dict):
+                scan_online_verify = sc_obj["online_verification"]
+        except Exception:
+            pass
+
     bundle = {
         "schema_version": "3.2",
         "detector_version": "pr3-sota-v2",
@@ -11900,6 +12470,8 @@ def cmd_export_report(args: argparse.Namespace) -> int:
             "notes": gallery_notes,
         },
         "coverage_disclosure": coverage_disclosure,
+        "journal_precheck": scan_journal_precheck,
+        "online_verification": scan_online_verify,
         "retracted_notes": retracted_notes,
         "author_responses": author_responses,
         "findings": findings,
