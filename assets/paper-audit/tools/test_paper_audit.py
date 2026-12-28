@@ -4450,7 +4450,6 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         # Update round-2 tracking CSV with conflicting status ("申诉-非错误") while stale round-1 HTML CSV still sits in out_dir!
         import os as _os, time as _time
         r2_csv = Path(exp2["csv_path"])
-        r2_txt = r2_csv.read_text(encoding="utf-8-sig")
         r2_csv.write_text(
             "\ufeff疑点编号,finding_key,run_id,原文具体位置,判定结论,作者处理,作者说明\r\n"
             f'A-01,{fkey1},pr51-r2,"Paper.pdf 第1页",确认不一致,申诉-非错误,"round2 newer reply"\r\n',
@@ -4464,6 +4463,99 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         rc3 = json.loads(Path(pf3["recheck_context_path"]).read_text(encoding="utf-8"))
         self.assertEqual(rc3["author_responses"][0]["author_status"], "申诉-非错误")
         self.assertEqual(self._run_tool("unlock", "--run-id", "pr51-r3", "--manifest", pf3["manifest_path"], "--lock-token", pf3["lock_token"]).returncode, 0)
+
+    def test_pr52_side_by_side_lightbox_and_two_tier_large_gallery(self) -> None:
+        """PR #52 regression gates:
+        1. Bracketed citation with trailing non-page qualifier (`第3页（main.pdf 表1）与第7页（supp.pdf 表2）`)
+        2. 2-tier adaptive gallery preview (items > max_items gracefully embed as 640px `thumb` instead of silent drop!)
+        3. Exact SHA-256 CSP digest + static DOM ID completeness with new side-by-side compare Lightbox controls
+        """
+        import base64 as _b64
+        import hashlib as _hl
+        import re as _re
+        from PIL import Image
+
+        # 1. Bracketed citation with trailing qualifier + ALL Opus 5.6 negative cross-file regression cases!
+        multi_mf = [{"rel_path": "main.pdf", "ext": ".pdf"}, {"rel_path": "supp.pdf", "ext": ".pdf"}]
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "第3页（main.pdf 表1）与第7页（supp.pdf 表2）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 7)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf 第3页（supp.pdf 第5-7页）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 5), ("supp.pdf", 6), ("supp.pdf", 7)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf 第3页（supp.pdf 第5、7页）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 5), ("supp.pdf", 7)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf 第3页（supp.pdf 第5至7页）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 5), ("supp.pdf", 6), ("supp.pdf", 7)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf 第3页（supp.pdf p5）"}, multi_mf),
+            [("main.pdf", 3)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf 第3页（supp.pdf 表2）"}, multi_mf),
+            [("main.pdf", 3)],
+        )
+
+        # 2. Large-package 2-tier preview (6 images with max_items=3, max_thumb_items=6 -> 3 full + 3 thumb!)
+        mir = self.base / "pr52_mir"
+        mir.mkdir()
+        rd = self.base / "pr52_rd"
+        rd.mkdir()
+        mf_files = []
+        for idx in range(6):
+            fn = f"Fig_{idx + 1:02d}.png"
+            Image.new("RGB", (900, 600), color=(40 * idx % 255, 110, 180)).save(mir / fn, "PNG")
+            mf_files.append({"rel_path": fn, "ext": ".png", "category": "figure", "size_bytes": (mir / fn).stat().st_size, "sha256": f"{idx:064x}"})
+        g_items, _, g_notes = pa._collect_visual_gallery(
+            rd,
+            {"run_id": "pr52-big", "readonly_mirror_dir": str(mir), "files": mf_files},
+            [],
+            [],
+            max_items=3,
+            max_thumb_items=6,
+        )
+        self.assertEqual(len(g_items), 6)
+        tiers = [g["preview_tier"] for g in g_items]
+        self.assertEqual(tiers.count("full"), 3)
+        self.assertEqual(tiers.count("thumb"), 3)
+        self.assertTrue(all(g["width"] <= 640 for g in g_items if g["preview_tier"] == "thumb"))
+        self.assertTrue(any("640px 紧凑缩略预览" in n for n in g_notes), g_notes)
+
+        # 3. Render HTML with side-by-side controls and verify exact CSP SHA-256 + static DOM ID completeness
+        out_html = self.base / "pr52_out.html"
+        pa._build_visual_html_report(
+            out_html,
+            title="PR52 Compare Test",
+            decision_code="FIX",
+            decision_banner="Fix",
+            summary_text="Summary",
+            run_id="pr52-big",
+            release_tag="r1",
+            generated_at_utc="2026-12-28T00:00:00Z",
+            is_partial=False,
+            manifest={"files": mf_files},
+            bundle={"counts": {}, "integrity": {"ok": True, "checked_files": 6}, "findings": []},
+            backbone={"source": "deterministic", "core_thesis": "Test", "key_architecture": [], "key_chains": [], "sections": []},
+            gallery_items=g_items,
+            finding_to_gallery={},
+            gallery_notes=g_notes,
+        )
+        html_txt = out_html.read_text(encoding="utf-8")
+        js_body = _re.search(r"<script>(.*?)</script>", html_txt, _re.S).group(1)
+        dig = _b64.b64encode(_hl.sha256(js_body.encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"script-src 'sha256-{dig}'", html_txt)
+        shell = html_txt.split('<script id="audit-report-data"')[0]
+        ids = set(_re.findall(r'\bid="([^"]+)"', shell)) | {"audit-report-data"}
+        refs = set(_re.findall(r'getElementById\(\s*["\']([^"\']+)["\']\s*\)', js_body))
+        self.assertEqual(refs - ids, set(), f"Missing DOM IDs: {refs - ids}")
+        for req_id in ("lb-compare-toggle", "lb-compare-select", "lb-sync-toggle", "lb-swap", "lb-pane-a", "lb-pane-b", "lb-img-b"):
+            self.assertIn(req_id, ids)
 
 
 if __name__ == "__main__":

@@ -8149,19 +8149,33 @@ def _extract_finding_page_refs(
         mentions = _find_file_mentions(txt)
         bracket_bound_mentions: set[int] = set()
         span_bracket_map: dict[int, tuple[str | None, bool]] = {}
-        # Pass 1: find standalone bracketed filename immediately after page span: `第3页（main.pdf）` / `p. 3 (main.pdf)`
-        # Requires BOTH opening bracket before filename AND closing bracket right after filename
-        # so `main.pdf 第3页（supp.pdf 第5页）` NEVER mis-binds page 3 to supp.pdf!
-        for s_idx, (_pos_s, pos_e, _ps) in enumerate(spans):
+        # Pass 1: find standalone bracketed filename immediately after page span: `第3页（main.pdf）` / `第3页（main.pdf 表1）` / `p. 3 (main.pdf)`
+        # Guard 1: reject if ANY other page span starts inside the brackets (covers ranges/lists like `第5-7页`, `第5、7页`, `p. 5`)
+        # Guard 2: reject if trailing text inside brackets contains `p\d+` or `第\d+`
+        # Guard 3: when trailing qualifier is non-empty (e.g. `表1`), bind ONLY if NO filename precedes pos_s in the same clause
+        #          so `main.pdf 第3页（supp.pdf 表2）` NEVER mis-binds page 3 to supp.pdf!
+        for s_idx, (pos_s, pos_e, _ps) in enumerate(spans):
+            has_same_clause_preceding = any(
+                m_idx2 not in bracket_bound_mentions
+                and m_e2 <= pos_s
+                and not re.search(r"[;；。！!?？\n]", txt[m_e2:pos_s])
+                for m_idx2, (_m_s2, m_e2, _rp2, _is_pdf2) in enumerate(mentions)
+            )
             for m_idx, (m_s, m_e, rp, is_pdf) in enumerate(mentions):
-                if (
-                    pos_e <= m_s <= pos_e + 8
-                    and re.fullmatch(r"\s*[（(\[【]\s*", txt[pos_e:m_s])
-                    and re.match(r"\s*[）)\]】]", txt[m_e:])
-                ):
-                    span_bracket_map[s_idx] = (rp, is_pdf)
-                    bracket_bound_mentions.add(m_idx)
-                    break
+                if pos_e <= m_s <= pos_e + 8 and re.fullmatch(r"\s*[（(\[【]\s*", txt[pos_e:m_s]):
+                    m_close = re.match(r"([^）)\]】]{0,20})[）)\]】]", txt[m_e:])
+                    if m_close:
+                        close_pos = m_e + m_close.end()
+                        trail = m_close.group(1)
+                        has_inner_span = any(m_e <= sp[0] < close_pos for sp in spans)
+                        has_inner_page_tok = bool(re.search(r"(?:第\s*[1-9]|(?<![A-Za-z0-9])pp?\.?\s*[1-9]|pages?\s+[1-9])", trail, re.I))
+                        if has_inner_span or has_inner_page_tok:
+                            continue
+                        if trail.strip() and has_same_clause_preceding:
+                            continue
+                        span_bracket_map[s_idx] = (rp, is_pdf)
+                        bracket_bound_mentions.add(m_idx)
+                        break
 
         for s_idx, (pos_s, _pos_e, ps) in enumerate(spans):
             bound: tuple[str | None, bool] | None = span_bracket_map.get(s_idx)
@@ -8327,6 +8341,8 @@ def _collect_visual_gallery(
     *,
     max_items: int = 48,
     max_total_bytes: int = 18_000_000,
+    max_thumb_items: int = 120,
+    max_thumb_total_bytes: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[str]], list[str]]:
     """Assemble priority-ordered offline visual gallery items (evidence crops, rendered figure pages,
     finding-cited PDF pages rendered read-only from readonly_mirror, and standalone source images)
@@ -8609,35 +8625,75 @@ def _collect_visual_gallery(
                 }
             )
 
-    # Sort cleanly: evidence crops first, then by file & natural page order while respecting byte cap
-    # Encode priority items first so finding-linked pages & evidence crops are never evicted by cap!
+    # Sort cleanly: finding-linked crops & pages first, then by file & natural page order while respecting 2-tier byte cap
+    # Tier 1: up to max_items (48) at full 1800px quality within max_total_bytes (18 MB)
+    # Tier 2: items #49..max_thumb_items (120) at compact 640px JPEG q=72 within max_thumb_total_bytes (24 MB)
     raw_candidates.sort(key=lambda x: (x["priority"], x["file"], x["page"], x["title"]))
     gallery_items: list[dict[str, Any]] = []
     gallery_notes: list[str] = []
     total_bytes = 0
+    full_count = 0
+    thumb_count = 0
     omitted_count = omitted_extra_pages
+    eff_thumb_cap = max(max_items, max_thumb_items)
+    eff_thumb_bytes = (
+        max(max_total_bytes, max_thumb_total_bytes)
+        if max_thumb_total_bytes is not None
+        else max(max_total_bytes, int(max_total_bytes * 4 // 3))
+    )
 
     for idx_c, cand in enumerate(raw_candidates):
-        if len(gallery_items) >= max_items:
+        if len(gallery_items) >= eff_thumb_cap:
             omitted_count += 1
             continue
+        use_thumb = (full_count >= max_items) or (total_bytes >= max_total_bytes)
+        enc_dim = 640 if use_thumb else 1800
+        enc_q = 72 if use_thumb else 86
         data_uri = ""
         w = h = b_len = 0
         p_notes: list[str] = []
+        preview_tier = "thumb" if use_thumb else "full"
         if "img_bytes" in cand:
-            data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(cand["img_bytes"], ext_hint=".png")
+            data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(
+                cand["img_bytes"], ext_hint=".png", max_dim=enc_dim, jpeg_quality=enc_q
+            )
         elif "img_path" in cand:
             try:
-                data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(cand["img_path"])
+                data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(
+                    cand["img_path"], max_dim=enc_dim, jpeg_quality=enc_q
+                )
             except Exception:
                 data_uri = ""
+
+        # If full-res encoding exceeded Tier-1 byte cap, gracefully downgrade THIS item to Tier-2 640px thumbnail!
+        if data_uri and not use_thumb and (total_bytes + b_len) > max_total_bytes:
+            use_thumb = True
+            preview_tier = "thumb"
+            if "img_bytes" in cand:
+                data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(
+                    cand["img_bytes"], ext_hint=".png", max_dim=640, jpeg_quality=72
+                )
+            elif "img_path" in cand:
+                try:
+                    data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(
+                        cand["img_path"], max_dim=640, jpeg_quality=72
+                    )
+                except Exception:
+                    data_uri = ""
+
         if not data_uri:
             omitted_count += 1
-        elif (total_bytes + b_len) > max_total_bytes:
+            preview_tier = "omitted"
+        elif (total_bytes + b_len) > eff_thumb_bytes:
             data_uri = ""
             omitted_count += 1
+            preview_tier = "omitted"
         else:
             total_bytes += b_len
+            if preview_tier == "thumb":
+                thumb_count += 1
+            else:
+                full_count += 1
 
         note_suffix = (" ｜ " + "；".join(p_notes)) if p_notes else ""
         gid = f"fig-{len(gallery_items) + 1}"
@@ -8646,6 +8702,7 @@ def _collect_visual_gallery(
                 "id": gid,
                 "kind": cand["kind"],
                 "kind_label": cand["kind_label"],
+                "preview_tier": preview_tier,
                 "title": cand["title"],
                 "subtitle": cand["subtitle"] + note_suffix,
                 "file": cand["file"],
@@ -8673,6 +8730,8 @@ def _collect_visual_gallery(
             if g["id"] not in finding_to_gallery[fid]:
                 finding_to_gallery[fid].append(g["id"])
 
+    if thumb_count > 0:
+        gallery_notes.append(f"其中 {thumb_count} 张图件采用 640px 紧凑缩略预览内嵌以兼顾大包体积，高清原图保留在原稿包及 runs/{manifest.get('run_id', '')}/ 中。")
     if omitted_count > 0:
         gallery_notes.append(f"为控制单文件体积或受限于单图编码上限，其余 {omitted_count} 张图件未内嵌预览，原始文件与渲染图保留在原稿包及 runs/{manifest.get('run_id', '')}/ 中。")
 
@@ -9332,8 +9391,10 @@ def _build_visual_html_report(
 
   // Gallery Section
   let activeGalleryFilter = "all";
+  let galleryQuery = "";
+  let gallerySearchBox = null;
   const gallerySub = document.getElementById("gallery-sub");
-  gallerySub.textContent = "共 " + galleryList.length + " 张图件（已内嵌 " + embeddedGalleryCount + " 张），支持全屏滚轮缩放、拖拽平移与侧边联动问题" +
+  gallerySub.textContent = "共 " + galleryList.length + " 张图件（已内嵌 " + embeddedGalleryCount + " 张），支持全屏滚轮缩放、拖拽平移、双图并排对比与侧边联动问题" +
     ((DATA.gallery_notes && DATA.gallery_notes.length) ? (" ｜ " + DATA.gallery_notes.join("；")) : "");
   const gFilters = document.getElementById("gallery-filters");
   const gFilterDefs = [
@@ -9348,9 +9409,13 @@ def _build_visual_html_report(
     const grid = document.getElementById("gallery-grid");
     grid.textContent = "";
     const filtered = galleryList.filter(g => {
-      if (activeGalleryFilter === "all") return true;
-      if (activeGalleryFilter === "linked") return (g.linked_finding_ids || []).length > 0;
-      return g.kind === activeGalleryFilter;
+      if (activeGalleryFilter === "linked" && !(g.linked_finding_ids || []).length) return false;
+      else if (activeGalleryFilter !== "all" && activeGalleryFilter !== "linked" && g.kind !== activeGalleryFilter) return false;
+      if (galleryQuery) {
+        const hay = [g.title, g.file, g.subtitle, g.caption_excerpt, g.kind_label, (g.linked_finding_ids || []).join(" ")].join(" ").toLowerCase();
+        if (!hay.includes(galleryQuery)) return false;
+      }
+      return true;
     });
     if (!filtered.length) {
       grid.appendChild(el("div", { class: "empty-state" }, "当前筛选条件下没有图件。"));
@@ -9365,8 +9430,8 @@ def _build_visual_html_report(
         const img = el("img", { alt: g.title || "图件" });
         img.src = uri;
         wrap.appendChild(img);
-        wrap.appendChild(el("span", { class: "fig-zoom-hint" }, "🔍 点击放大查看"));
-        wrap.addEventListener("click", () => openLightbox(gIdx));
+        wrap.appendChild(el("span", { class: "fig-zoom-hint" }, g.preview_tier === "thumb" ? "🔍 缩略预览（点击查看）" : "🔍 点击放大查看"));
+        wrap.addEventListener("click", () => openLightbox(gIdx, false));
       } else {
         wrap.appendChild(el("div", { style: "padding:16px;color:#64748b;font-size:12.5px" }, "超出单文件内嵌上限，请查看本地文件：" + (g.source_rel_path || "")));
       }
@@ -9374,14 +9439,22 @@ def _build_visual_html_report(
       const body = el("div", { class: "fig-body" });
       const trow = el("div", { class: "fig-title-row" });
       trow.appendChild(el("span", { class: "fig-title" }, g.title || g.file));
-      trow.appendChild(el("span", { class: "badge badge-info" }, g.kind_label || g.kind));
+      const bWrap = el("div", { style: "display:flex;gap:4px;align-items:center;flex-wrap:wrap" });
+      if (g.preview_tier === "thumb") bWrap.appendChild(el("span", { class: "badge badge-muted" }, "640px 缩略"));
+      bWrap.appendChild(el("span", { class: "badge badge-info" }, g.kind_label || g.kind));
+      trow.appendChild(bWrap);
       body.appendChild(trow);
       if (g.caption_excerpt) body.appendChild(el("div", { class: "fig-caption" }, g.caption_excerpt));
       const pills = el("div", { class: "pill-row" });
       if (uri) {
-        const openBtn = el("button", { type: "button", class: "pill-btn p-fig" }, "放大查看原图");
-        openBtn.addEventListener("click", () => openLightbox(gIdx));
+        const openBtn = el("button", { type: "button", class: "pill-btn p-fig" }, g.preview_tier === "thumb" ? "查看缩略预览" : "放大查看原图");
+        openBtn.addEventListener("click", () => openLightbox(gIdx, false));
         pills.appendChild(openBtn);
+        if (galleryList.length >= 2) {
+          const cmpBtn = el("button", { type: "button", class: "pill-btn" }, "⚖ 并排对比");
+          cmpBtn.addEventListener("click", () => openLightbox(gIdx, true));
+          pills.appendChild(cmpBtn);
+        }
       }
       (g.linked_finding_ids || []).forEach(fid => { const fp = makeFindingPill(fid); if (fp) pills.appendChild(fp); });
       body.appendChild(pills);
@@ -9399,6 +9472,9 @@ def _build_visual_html_report(
     });
     gFilters.appendChild(chip);
   });
+  gallerySearchBox = el("input", { type: "search", class: "search-input", placeholder: "搜索图件文件名、页码或图注…" });
+  gallerySearchBox.addEventListener("input", () => { galleryQuery = gallerySearchBox.value.trim().toLowerCase(); renderGallery(); });
+  gFilters.appendChild(gallerySearchBox);
   renderGallery();
 
   // Findings Section & Closed-Loop Offline Author Rebuttal State
@@ -9828,58 +9904,144 @@ def _build_visual_html_report(
   mfPanel.appendChild(tbl);
   covGrid.appendChild(mfPanel);
 
-  // Lightbox Zoom & Pan
+  // Lightbox Zoom, Pan & Side-by-Side Synchronized Comparison
   const lb = document.getElementById("lightbox");
   const lbImg = document.getElementById("lb-img");
+  const lbImgB = document.getElementById("lb-img-b");
   const lbStage = document.getElementById("lb-stage");
+  const lbPaneA = document.getElementById("lb-pane-a");
+  const lbPaneB = document.getElementById("lb-pane-b");
+  const lbPaneACap = document.getElementById("lb-pane-a-cap");
+  const lbPaneBCap = document.getElementById("lb-pane-b-cap");
+  const lbEmptyA = document.getElementById("lb-empty-a");
+  const lbEmptyB = document.getElementById("lb-empty-b");
   const lbSide = document.getElementById("lb-side");
   const lbTitle = document.getElementById("lb-title");
   const lbZoomPct = document.getElementById("lb-zoom-pct");
-  const lbEmpty = el("div", { style: "color:#e2e8f0;font-size:13.5px;padding:24px;text-align:center;display:none" });
-  lbStage.appendChild(lbEmpty);
+  const lbCompareToggle = document.getElementById("lb-compare-toggle");
+  const lbCompareSelect = document.getElementById("lb-compare-select");
+  const lbSyncToggle = document.getElementById("lb-sync-toggle");
+  const lbSwapBtn = document.getElementById("lb-swap");
+
   let lbIndex = 0;
-  let zoom = 1;
-  let panX = 0;
-  let panY = 0;
-  let dragging = false;
+  let lbIndexB = galleryList.length > 1 ? 1 : 0;
+  let compareMode = false;
+  let syncPan = true;
+  let zoomA = 1, panAX = 0, panAY = 0;
+  let zoomB = 1, panBX = 0, panBY = 0;
+  let dragPane = null;
   let dragStartX = 0;
   let dragStartY = 0;
 
-  function applyTransform() {
-    lbImg.style.transform = "translate(" + panX + "px, " + panY + "px) scale(" + zoom + ")";
-    lbZoomPct.textContent = Math.round(zoom * 100) + "%";
+  if (galleryList.length < 2) {
+    lbCompareToggle.style.display = "none";
+  } else {
+    galleryList.forEach((g, i) => {
+      const opt = el("option", { value: String(i) }, (i + 1) + ". " + (g.title || g.file));
+      lbCompareSelect.appendChild(opt);
+    });
   }
-  function resetTransform() { zoom = 1; panX = 0; panY = 0; applyTransform(); }
+
+  function pickDefaultCompareIndex(idx) {
+    if (galleryList.length < 2) return 0;
+    const cur = galleryList[idx];
+    const curFids = new Set(cur.linked_finding_ids || []);
+    const hasImg = (i) => Boolean(safeDataImg(galleryList[i].data_uri));
+    // Prefer candidates with embedded preview images, ranked by shared findings -> different file -> next item
+    if (curFids.size) {
+      for (let i = 0; i < galleryList.length; i++) {
+        if (i !== idx && hasImg(i) && (galleryList[i].linked_finding_ids || []).some(fid => curFids.has(fid))) return i;
+      }
+    }
+    for (let i = 0; i < galleryList.length; i++) {
+      if (i !== idx && hasImg(i) && galleryList[i].file !== cur.file) return i;
+    }
+    for (let step = 1; step < galleryList.length; step++) {
+      const cand = (idx + step) % galleryList.length;
+      if (hasImg(cand)) return cand;
+    }
+    return (idx + 1) % galleryList.length;
+  }
+
+  function applyTransform() {
+    lbImg.style.transform = "translate(" + panAX + "px, " + panAY + "px) scale(" + zoomA + ")";
+    lbImgB.style.transform = "translate(" + panBX + "px, " + panBY + "px) scale(" + zoomB + ")";
+    lbZoomPct.textContent = compareMode && !syncPan
+      ? (Math.round(zoomA * 100) + "% / " + Math.round(zoomB * 100) + "%")
+      : (Math.round(zoomA * 100) + "%");
+  }
+  function resetTransform() {
+    zoomA = 1; panAX = 0; panAY = 0;
+    zoomB = 1; panBX = 0; panBY = 0;
+    applyTransform();
+  }
+
+  function renderPaneImage(g, imgNode, emptyNode, capNode, prefix) {
+    capNode.textContent = prefix + (g.title || g.file) + (g.preview_tier === "thumb" ? " · 640px 缩略预览" : "");
+    const uri = safeDataImg(g.data_uri);
+    if (uri) {
+      imgNode.src = uri;
+      imgNode.style.display = "block";
+      emptyNode.style.display = "none";
+    } else {
+      imgNode.removeAttribute("src");
+      imgNode.style.display = "none";
+      emptyNode.textContent = "该图件超出单文件内嵌上限，请查看本地文件：" + (g.source_rel_path || g.file || "");
+      emptyNode.style.display = "block";
+    }
+  }
+
+  function updateCompareChrome() {
+    lbStage.classList.toggle("compare-mode", compareMode);
+    lbPaneB.style.display = compareMode ? "flex" : "none";
+    lbPaneACap.style.display = compareMode ? "block" : "none";
+    lbCompareToggle.classList.toggle("active", compareMode);
+    lbCompareToggle.textContent = compareMode ? "退出并排 (C)" : "⚖ 并排对比 (C)";
+    lbCompareSelect.style.display = compareMode ? "inline-block" : "none";
+    lbSyncToggle.style.display = compareMode ? "inline-flex" : "none";
+    lbSwapBtn.style.display = compareMode ? "inline-flex" : "none";
+    lbSyncToggle.classList.toggle("active", syncPan);
+    lbSyncToggle.textContent = syncPan ? "🔗 同步缩放" : "🔓 独立缩放";
+  }
 
   function renderLightboxItem() {
     if (!galleryList.length) return;
     const g = galleryList[lbIndex];
-    lbTitle.textContent = (lbIndex + 1) + " / " + galleryList.length + " · " + (g.title || g.file);
-    const uri = safeDataImg(g.data_uri);
-    if (uri) {
-      lbImg.src = uri;
-      lbImg.style.display = "block";
-      lbEmpty.style.display = "none";
-    } else {
-      lbImg.removeAttribute("src");
-      lbImg.style.display = "none";
-      lbEmpty.textContent = "该图件超出单文件内嵌上限，请查看本地文件：" + (g.source_rel_path || g.file || "");
-      lbEmpty.style.display = "block";
+    const gB = galleryList[lbIndexB] || g;
+    lbTitle.textContent = compareMode
+      ? ("并排对比：" + (g.title || g.file) + " ⇄ " + (gB.title || gB.file))
+      : ((lbIndex + 1) + " / " + galleryList.length + " · " + (g.title || g.file));
+    renderPaneImage(g, lbImg, lbEmptyA, lbPaneACap, "左图 A · ");
+    if (compareMode) {
+      lbCompareSelect.value = String(lbIndexB);
+      renderPaneImage(gB, lbImgB, lbEmptyB, lbPaneBCap, "右图 B · ");
     }
+    updateCompareChrome();
     resetTransform();
 
     lbSide.textContent = "";
-    lbSide.appendChild(el("div", { class: "lb-sec-title" }, "图件信息"));
+    lbSide.appendChild(el("div", { class: "lb-sec-title" }, compareMode ? "左图 A 信息" : "图件信息"));
     lbSide.appendChild(el("div", { style: "font-size:13px;font-weight:700" }, g.title || ""));
     lbSide.appendChild(el("div", { class: "mono", style: "font-size:11.5px;color:#64748b;word-break:break-all" }, (g.source_rel_path || g.file) + (g.width ? (" (" + g.width + "×" + g.height + ")") : "")));
     if (g.subtitle) lbSide.appendChild(el("div", { style: "font-size:12.5px;color:#475569" }, g.subtitle));
 
-    lbSide.appendChild(el("div", { class: "lb-sec-title", style: "margin-top:6px" }, "关联审查发现 (" + (g.linked_finding_ids || []).length + ")"));
-    const lfids = g.linked_finding_ids || [];
-    if (!lfids.length) {
-      lbSide.appendChild(el("div", { style: "font-size:12.5px;color:#64748b" }, "该图页暂无直接绑定的问题条目。"));
+    if (compareMode) {
+      lbSide.appendChild(el("div", { class: "lb-sec-title", style: "margin-top:6px" }, "右图 B 信息"));
+      lbSide.appendChild(el("div", { style: "font-size:13px;font-weight:700" }, gB.title || ""));
+      lbSide.appendChild(el("div", { class: "mono", style: "font-size:11.5px;color:#64748b;word-break:break-all" }, (gB.source_rel_path || gB.file) + (gB.width ? (" (" + gB.width + "×" + gB.height + ")") : "")));
+      if (gB.subtitle) lbSide.appendChild(el("div", { style: "font-size:12.5px;color:#475569" }, gB.subtitle));
+    }
+
+    const lfidsSet = [];
+    (g.linked_finding_ids || []).forEach(fid => { if (!lfidsSet.includes(fid)) lfidsSet.push(fid); });
+    if (compareMode) {
+      (gB.linked_finding_ids || []).forEach(fid => { if (!lfidsSet.includes(fid)) lfidsSet.push(fid); });
+    }
+    lbSide.appendChild(el("div", { class: "lb-sec-title", style: "margin-top:6px" }, "关联审查发现 (" + lfidsSet.length + ")"));
+    if (!lfidsSet.length) {
+      lbSide.appendChild(el("div", { style: "font-size:12.5px;color:#64748b" }, "当前图页暂无直接绑定的问题条目。"));
     } else {
-      lfids.forEach(fid => {
+      lfidsSet.forEach(fid => {
         const f = findingById[fid];
         if (!f) return;
         const box = el("div", { class: "lb-finding" });
@@ -9895,14 +10057,18 @@ def _build_visual_html_report(
     }
 
     if (g.full_page_text) {
-      lbSide.appendChild(el("div", { class: "lb-sec-title", style: "margin-top:6px" }, "该页提取文本 / 图注"));
+      lbSide.appendChild(el("div", { class: "lb-sec-title", style: "margin-top:6px" }, compareMode ? "左图 A 提取文本 / 图注" : "该页提取文本 / 图注"));
       lbSide.appendChild(el("div", { class: "lb-raw-text" }, g.full_page_text));
     }
   }
 
-  function openLightbox(idx) {
+  function openLightbox(idx, startCompare) {
     if (!galleryList.length) return;
     lbIndex = Math.max(0, Math.min(galleryList.length - 1, idx));
+    compareMode = Boolean(startCompare) && galleryList.length >= 2;
+    if (compareMode) {
+      lbIndexB = pickDefaultCompareIndex(lbIndex);
+    }
     renderLightboxItem();
     lb.classList.add("open");
     document.body.style.overflow = "hidden";
@@ -9911,12 +10077,21 @@ def _build_visual_html_report(
   function closeLightbox() {
     lb.classList.remove("open");
     document.body.style.overflow = "";
+    dragPane = null;
   }
 
   document.getElementById("lb-close").addEventListener("click", closeLightbox);
   document.getElementById("lb-reset").addEventListener("click", resetTransform);
-  document.getElementById("lb-zoom-in").addEventListener("click", () => { zoom = Math.min(4, zoom + 0.35); applyTransform(); });
-  document.getElementById("lb-zoom-out").addEventListener("click", () => { zoom = Math.max(0.5, zoom - 0.35); applyTransform(); });
+  document.getElementById("lb-zoom-in").addEventListener("click", () => {
+    zoomA = Math.min(5, zoomA + 0.35);
+    if (!compareMode || syncPan) zoomB = zoomA;
+    applyTransform();
+  });
+  document.getElementById("lb-zoom-out").addEventListener("click", () => {
+    zoomA = Math.max(0.5, zoomA - 0.35);
+    if (!compareMode || syncPan) zoomB = zoomA;
+    applyTransform();
+  });
   document.getElementById("lb-prev").addEventListener("click", () => {
     if (!galleryList.length) return;
     lbIndex = (lbIndex - 1 + galleryList.length) % galleryList.length;
@@ -9927,39 +10102,95 @@ def _build_visual_html_report(
     lbIndex = (lbIndex + 1) % galleryList.length;
     renderLightboxItem();
   });
-
-  lbStage.addEventListener("wheel", (e) => {
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.2 : -0.2;
-    zoom = Math.max(0.5, Math.min(4, zoom + delta));
-    applyTransform();
-  }, { passive: false });
-  lbStage.addEventListener("mousedown", (e) => {
-    e.preventDefault();
-    dragging = true;
-    dragStartX = e.clientX - panX;
-    dragStartY = e.clientY - panY;
-    lbStage.classList.add("dragging");
+  lbCompareToggle.addEventListener("click", () => {
+    if (galleryList.length < 2) return;
+    compareMode = !compareMode;
+    if (compareMode) {
+      lbIndexB = pickDefaultCompareIndex(lbIndex);
+    }
+    renderLightboxItem();
   });
+  lbCompareSelect.addEventListener("change", () => {
+    const v = parseInt(lbCompareSelect.value, 10);
+    if (!Number.isNaN(v) && v >= 0 && v < galleryList.length) {
+      lbIndexB = v;
+      renderLightboxItem();
+    }
+    lbCompareSelect.blur();
+  });
+  lbSyncToggle.addEventListener("click", () => {
+    syncPan = !syncPan;
+    if (syncPan) {
+      zoomB = zoomA; panBX = panAX; panBY = panAY;
+    }
+    updateCompareChrome();
+    applyTransform();
+  });
+  lbSwapBtn.addEventListener("click", () => {
+    if (!compareMode) return;
+    const tmp = lbIndex;
+    lbIndex = lbIndexB;
+    lbIndexB = tmp;
+    renderLightboxItem();
+  });
+
+  function bindPaneInteraction(paneNode, paneKey) {
+    paneNode.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.2 : -0.2;
+      if (!compareMode || syncPan) {
+        zoomA = Math.max(0.5, Math.min(5, zoomA + delta));
+        zoomB = zoomA;
+      } else if (paneKey === "a") {
+        zoomA = Math.max(0.5, Math.min(5, zoomA + delta));
+      } else {
+        zoomB = Math.max(0.5, Math.min(5, zoomB + delta));
+      }
+      applyTransform();
+    }, { passive: false });
+    paneNode.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      dragPane = paneKey;
+      const curX = (paneKey === "b" && !syncPan) ? panBX : panAX;
+      const curY = (paneKey === "b" && !syncPan) ? panBY : panAY;
+      dragStartX = e.clientX - curX;
+      dragStartY = e.clientY - curY;
+      paneNode.classList.add("dragging");
+    });
+  }
+  bindPaneInteraction(lbPaneA, "a");
+  bindPaneInteraction(lbPaneB, "b");
+
   window.addEventListener("mousemove", (e) => {
-    if (!dragging) return;
-    panX = e.clientX - dragStartX;
-    panY = e.clientY - dragStartY;
+    if (!dragPane) return;
+    const nx = e.clientX - dragStartX;
+    const ny = e.clientY - dragStartY;
+    if (!compareMode || syncPan) {
+      panAX = nx; panAY = ny; panBX = nx; panBY = ny;
+    } else if (dragPane === "a") {
+      panAX = nx; panAY = ny;
+    } else {
+      panBX = nx; panBY = ny;
+    }
     applyTransform();
   });
   window.addEventListener("mouseup", () => {
-    dragging = false;
-    lbStage.classList.remove("dragging");
+    dragPane = null;
+    lbPaneA.classList.remove("dragging");
+    lbPaneB.classList.remove("dragging");
   });
   window.addEventListener("keydown", (e) => {
     if (!lb.classList.contains("open")) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key === "Escape") closeLightbox();
-    else if (e.key === "ArrowLeft") document.getElementById("lb-prev").click();
+    if (e.key === "Escape") { closeLightbox(); return; }
+    const tag = (document.activeElement && document.activeElement.tagName) ? document.activeElement.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "ArrowLeft") document.getElementById("lb-prev").click();
     else if (e.key === "ArrowRight") document.getElementById("lb-next").click();
     else if (e.key === "+" || e.key === "=") document.getElementById("lb-zoom-in").click();
     else if (e.key === "-") document.getElementById("lb-zoom-out").click();
     else if (e.key === "0") resetTransform();
+    else if ((e.key === "c" || e.key === "C") && galleryList.length >= 2) lbCompareToggle.click();
   });
 
   // Expand all findings, gallery items & panels when printing / saving PDF
@@ -9971,8 +10202,10 @@ def _build_visual_html_report(
       fFilters.querySelectorAll(".chip").forEach((c, i) => c.classList.toggle("active", i === 0));
       renderFindings();
     }
-    if (activeGalleryFilter !== "all") {
+    if (activeGalleryFilter !== "all" || galleryQuery) {
       activeGalleryFilter = "all";
+      galleryQuery = "";
+      if (gallerySearchBox) gallerySearchBox.value = "";
       gFilters.querySelectorAll(".chip").forEach((c, i) => c.classList.toggle("active", i === 0));
       renderGallery();
     }
@@ -10540,6 +10773,20 @@ details.panel summary::-webkit-details-marker {{ display: none; }}
   cursor: pointer;
 }}
 .lb-btn:hover {{ background: rgba(255,255,255,0.20); }}
+.lb-btn.active {{
+  background: var(--accent);
+  border-color: var(--accent-bd);
+  color: #ffffff;
+}}
+.lb-select {{
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255,255,255,0.28);
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 12px;
+  max-width: 240px;
+}}
 .lb-main {{
   flex: 1;
   min-height: 0;
@@ -10552,13 +10799,54 @@ details.panel summary::-webkit-details-marker {{ display: none; }}
 .lb-stage {{
   position: relative;
   overflow: hidden;
+  display: grid;
+  grid-template-columns: 1fr;
+  min-height: 0;
+  min-width: 0;
+}}
+.lb-stage.compare-mode {{
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  background: rgba(255,255,255,0.12);
+}}
+.lb-pane {{
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: grab;
   user-select: none;
+  background: rgba(15,23,42,0.55);
+  min-width: 0;
+  min-height: 0;
 }}
-.lb-stage.dragging {{ cursor: grabbing; }}
+.lb-pane.dragging {{ cursor: grabbing; }}
+.lb-pane-cap {{
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  z-index: 5;
+  background: rgba(15,23,42,0.82);
+  color: #f8fafc;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid rgba(255,255,255,0.18);
+  pointer-events: none;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.lb-empty {{
+  color: #e2e8f0;
+  font-size: 13.5px;
+  padding: 24px;
+  text-align: center;
+  display: none;
+}}
 .lb-stage img {{
   max-width: 94%;
   max-height: 92%;
@@ -10850,6 +11138,10 @@ details.panel summary::-webkit-details-marker {{ display: none; }}
     <div class="lb-controls">
       <button type="button" class="lb-btn" id="lb-prev">← 上一张</button>
       <button type="button" class="lb-btn" id="lb-next">下一张 →</button>
+      <button type="button" class="lb-btn" id="lb-compare-toggle">⚖ 并排对比 (C)</button>
+      <select class="lb-select" id="lb-compare-select" aria-label="选择右侧对比图件" style="display:none"></select>
+      <button type="button" class="lb-btn" id="lb-sync-toggle" style="display:none">🔗 同步缩放</button>
+      <button type="button" class="lb-btn" id="lb-swap" style="display:none">⇄ 互换</button>
       <button type="button" class="lb-btn" id="lb-zoom-out">－ 缩小</button>
       <span id="lb-zoom-pct" style="font-size:12px;min-width:44px;text-align:center">100%</span>
       <button type="button" class="lb-btn" id="lb-zoom-in">＋ 放大</button>
@@ -10859,7 +11151,16 @@ details.panel summary::-webkit-details-marker {{ display: none; }}
   </div>
   <div class="lb-main">
     <div class="lb-stage" id="lb-stage">
-      <img id="lb-img" alt="图件预览">
+      <div class="lb-pane" id="lb-pane-a">
+        <div class="lb-pane-cap" id="lb-pane-a-cap" style="display:none"></div>
+        <img id="lb-img" alt="图件预览">
+        <div class="lb-empty" id="lb-empty-a"></div>
+      </div>
+      <div class="lb-pane" id="lb-pane-b" style="display:none">
+        <div class="lb-pane-cap" id="lb-pane-b-cap"></div>
+        <img id="lb-img-b" alt="对比图件预览">
+        <div class="lb-empty" id="lb-empty-b"></div>
+      </div>
     </div>
     <aside class="lb-side" id="lb-side"></aside>
   </div>
