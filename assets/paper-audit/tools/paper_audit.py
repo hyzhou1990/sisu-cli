@@ -6087,10 +6087,15 @@ def _read_author_tracking_file(path: Path) -> tuple[list[dict[str, str]], list[s
             False,
         )
 
+    def _unescape_formula_guard(s: str) -> str:
+        if len(s) >= 2 and s[0] == "'" and s[1] in ("=", "+", "-", "@", "\t", "\r"):
+            return s[1:]
+        return s
+
     responses: list[dict[str, str]] = []
     for row in rows_dicts:
-        status_val = (row.get("作者处理") or row.get("作者回填状态") or row.get("author_status") or "").strip()
-        note_val = (row.get("作者说明") or "").strip()
+        status_val = _unescape_formula_guard((row.get("作者处理") or row.get("作者回填状态") or row.get("author_status") or "").strip())
+        note_val = _unescape_formula_guard((row.get("作者说明") or "").strip())
         combined = f"{status_val}：{note_val}" if (status_val and note_val) else (status_val or note_val)
         if combined:
             responses.append(
@@ -6145,7 +6150,7 @@ def cmd_recheck_diff(args: argparse.Namespace) -> int:
     author_responses: list[dict[str, str]] = []
     seen_resp_keys: set[str] = set()
     track_inputs: list[Path] = []
-    for raw_t in (getattr(args, "csv", ""), getattr(args, "csv2", "")):
+    for raw_t in (getattr(args, "csv", ""), getattr(args, "csv2", ""), getattr(args, "csv3", "")):
         if raw_t and Path(raw_t).expanduser().exists():
             tp = Path(raw_t).expanduser().resolve()
             if tp not in track_inputs:
@@ -8025,12 +8030,14 @@ def _extract_finding_page_refs(
     manifest_files: list[dict[str, Any]],
 ) -> list[tuple[str, int]]:
     """Extract (pdf_rel_path, 1-based page_no) pairs referenced by a finding's location/evidence.
-    Ties each page reference to the nearest preceding manifest filename on word/token boundaries
-    (preventing cross-PDF Cartesian leakage, substring matches like s1.pdf inside figs1.pdf,
-    and false single-PDF fallback when a non-PDF file like table.docx is cited).
+    - Matches filenames on token boundaries (longest token first: figs1.pdf beats s1.pdf).
+    - Skips ambiguous duplicate basenames across subdirectories (e.g. a/main.pdf vs b/main.pdf) unless full rel_path is given.
+    - Supports both filename-before-page (`main.pdf p. 3`) and bracketed page-before-filename (`第3页（main.pdf）`, `p. 3 (main.pdf)`).
+    - Uses single-PDF fallback ONLY when zero manifest files (including non-PDFs and ambiguous basenames) are mentioned.
     """
     pdf_set: set[str] = set()
-    all_entries: list[tuple[str, bool, list[str]]] = []
+    all_entries: list[tuple[str, bool, str]] = []
+    basename_counts: Counter[str] = Counter()
     for e in manifest_files:
         rp = str(e.get("rel_path") or "")
         if not rp:
@@ -8038,21 +8045,30 @@ def _extract_finding_page_refs(
         is_pdf = str(e.get("ext") or "").lower() == ".pdf"
         if is_pdf:
             pdf_set.add(rp)
-        names = [rp]
         bn = Path(rp).name
-        if bn and bn != rp:
-            names.append(bn)
-        all_entries.append((rp, is_pdf, names))
+        if bn:
+            basename_counts[bn.lower()] += 1
+        all_entries.append((rp, is_pdf, bn))
     if not pdf_set:
         return []
 
-    # Build boundary-safe filename matcher (longest token first so figs1.pdf beats s1.pdf!)
-    token_to_meta: dict[str, tuple[str, bool]] = {}
-    for rp, is_pdf, names in all_entries:
-        for nm in names:
-            key = nm.lower()
-            if key not in token_to_meta:
-                token_to_meta[key] = (rp, is_pdf)
+    # Build boundary-safe filename matcher:
+    # - Every full rel_path maps uniquely to (rp, is_pdf)
+    # - A bare basename maps to (rp, is_pdf) ONLY if unique across manifest; duplicate basenames map to (None, False) (ambiguous!)
+    token_to_meta: dict[str, tuple[str | None, bool]] = {}
+    for rp, is_pdf, bn in all_entries:
+        token_to_meta[rp.lower()] = (rp, is_pdf)
+    for rp, is_pdf, bn in all_entries:
+        if not bn:
+            continue
+        bkey = bn.lower()
+        if bkey in token_to_meta:
+            continue
+        if basename_counts[bkey] == 1:
+            token_to_meta[bkey] = (rp, is_pdf)
+        else:
+            token_to_meta[bkey] = (None, False)
+
     sorted_tokens = sorted(token_to_meta.keys(), key=len, reverse=True)
     file_pat = (
         re.compile(
@@ -8067,18 +8083,18 @@ def _extract_finding_page_refs(
     ev_text = str(finding.get("evidence") or "")
     combined = f"{loc_text}\n{ev_text}"
 
-    def _find_file_mentions(txt: str) -> list[tuple[int, int, str, bool]]:
+    def _find_file_mentions(txt: str) -> list[tuple[int, int, str | None, bool]]:
         if not file_pat or not txt:
             return []
-        out_m: list[tuple[int, int, str, bool]] = []
+        out_m: list[tuple[int, int, str | None, bool]] = []
         for m in file_pat.finditer(txt):
             meta = token_to_meta.get(m.group(1).lower())
-            if meta:
+            if meta is not None:
                 out_m.append((m.start(), m.end(), meta[0], meta[1]))
         return out_m
 
-    def _parse_page_spans(txt: str) -> list[tuple[int, list[int]]]:
-        spans: list[tuple[int, list[int]]] = []
+    def _parse_page_spans(txt: str) -> list[tuple[int, int, list[int]]]:
+        spans: list[tuple[int, int, list[int]]] = []
         if not txt:
             return spans
         # Chinese multi-page forms: 第1页, 第1、3页, 第 1, 2 页, 第1-3页, 第1至3页
@@ -8095,7 +8111,7 @@ def _extract_finding_page_refs(
                     if 1 <= pn <= 2000:
                         ps.append(pn)
             if ps:
-                spans.append((m.start(), ps))
+                spans.append((m.start(), m.end(), ps))
         # English forms: require explicit `page(s)` or dotted `p.` / `pp.` AND positive non-zero-leading integer
         # (never matches protein names like `p53`/`p21`/`p16`/`p38` or p-values like `p.05`/`p 0.05`!)
         for m in re.finditer(
@@ -8115,7 +8131,7 @@ def _extract_finding_page_refs(
                     if 1 <= pn <= 2000:
                         ps.append(pn)
             if ps:
-                spans.append((m.start(), ps))
+                spans.append((m.start(), m.end(), ps))
         spans.sort(key=lambda x: x[0])
         return spans
 
@@ -8131,20 +8147,38 @@ def _extract_finding_page_refs(
         if not spans:
             continue
         mentions = _find_file_mentions(txt)
-        for pos, ps in spans:
-            bound: tuple[str, bool] | None = None
-            preceding = [m for m in mentions if m[0] <= pos]
-            if preceding:
-                _, _, rp, is_pdf = preceding[-1]
-                bound = (rp, is_pdf)
-            elif len(mentions) == 1:
-                _, _, rp, is_pdf = mentions[0]
-                bound = (rp, is_pdf)
-            elif len(unique_combined_files) == 1:
-                bound = unique_combined_files[0]
-            elif not all_mentions_combined and only_pdf:
-                bound = (only_pdf, True)
-            if bound is None or not bound[1]:
+        bracket_bound_mentions: set[int] = set()
+        span_bracket_map: dict[int, tuple[str | None, bool]] = {}
+        # Pass 1: find standalone bracketed filename immediately after page span: `第3页（main.pdf）` / `p. 3 (main.pdf)`
+        # Requires BOTH opening bracket before filename AND closing bracket right after filename
+        # so `main.pdf 第3页（supp.pdf 第5页）` NEVER mis-binds page 3 to supp.pdf!
+        for s_idx, (_pos_s, pos_e, _ps) in enumerate(spans):
+            for m_idx, (m_s, m_e, rp, is_pdf) in enumerate(mentions):
+                if (
+                    pos_e <= m_s <= pos_e + 8
+                    and re.fullmatch(r"\s*[（(\[【]\s*", txt[pos_e:m_s])
+                    and re.match(r"\s*[）)\]】]", txt[m_e:])
+                ):
+                    span_bracket_map[s_idx] = (rp, is_pdf)
+                    bracket_bound_mentions.add(m_idx)
+                    break
+
+        for s_idx, (pos_s, _pos_e, ps) in enumerate(spans):
+            bound: tuple[str | None, bool] | None = span_bracket_map.get(s_idx)
+            # Pass 2: nearest preceding filename mention (excluding mentions already bracket-bound to an earlier span)
+            if bound is None:
+                preceding = [m for m_idx, m in enumerate(mentions) if m_idx not in bracket_bound_mentions and m[0] <= pos_s]
+                if preceding:
+                    _, _, rp, is_pdf = preceding[-1]
+                    bound = (rp, is_pdf)
+                elif len(mentions) == 1:
+                    _, _, rp, is_pdf = mentions[0]
+                    bound = (rp, is_pdf)
+                elif len(unique_combined_files) == 1:
+                    bound = unique_combined_files[0]
+                elif not all_mentions_combined and only_pdf:
+                    bound = (only_pdf, True)
+            if bound is None or not bound[1] or not bound[0]:
                 continue
             for pno in ps:
                 pair = (bound[0], pno)
@@ -8167,7 +8201,7 @@ def _encode_preview_image_data_uri(
     """Encode an image path or raw bytes into a compact offline data:image URI.
     Returns (data_uri, width, height, byte_len, preview_notes).
     Safely honors EXIF orientation, normalizes 16-bit/float microscopy/blot images (I;16, I, F)
-    so they never clip to solid white, and reports multi-frame TIFF previews.
+    over finite pixels only (handling NaN/Inf and constant-value images cleanly), and reports multi-frame TIFF previews.
     """
     import base64
     import io as _io
@@ -8216,14 +8250,51 @@ def _encode_preview_image_data_uri(
                 im = _PILImageOps.exif_transpose(im_raw)
             except Exception:
                 im = im_raw
-            # Scale 16-bit / 32-bit int / float microscopy & Western blot originals cleanly instead of clipping >255 to solid white!
+            # Scale 16-bit / 32-bit int / float microscopy & Western blot originals cleanly over finite pixels only!
             if im.mode.startswith("I") or im.mode == "F":
                 f_im = im.convert("F")
-                lo, hi = f_im.getextrema()
-                scale = (255.0 / (hi - lo)) if hi > lo else 0.0
-                offset = -lo * scale
-                im = f_im.point(lambda v: v * scale + offset).convert("L")
-                preview_notes.append("高动态范围/16-bit 图像已做线性对比度拉伸预览")
+                try:
+                    import numpy as _np
+
+                    arr = _np.asarray(f_im, dtype=_np.float32)
+                    finite = _np.isfinite(arr)
+                    has_nonfinite = not bool(finite.all())
+                    if not bool(finite.any()):
+                        return "", 0, 0, 0, ["浮点图像不含有效有限像素，已跳过预览"]
+                    lo = float(arr[finite].min())
+                    hi = float(arr[finite].max())
+                    if hi <= lo:
+                        out_u8 = _np.where(finite, _np.uint8(128), _np.uint8(0))
+                        im = _PILImage.fromarray(out_u8, mode="L")
+                        preview_notes.append("高动态范围/16-bit 图像为单一常数像素值，已以中灰预览")
+                    else:
+                        scaled = _np.zeros(arr.shape, dtype=_np.uint8)
+                        norm = (arr[finite] - lo) * (255.0 / (hi - lo))
+                        scaled[finite] = _np.clip(norm, 0.0, 255.0).astype(_np.uint8)
+                        im = _PILImage.fromarray(scaled, mode="L")
+                        note_s = "高动态范围/16-bit 图像已做线性对比度拉伸预览"
+                        if has_nonfinite:
+                            note_s += "（含 NaN/Inf 非有限像素，预览置黑）"
+                        preview_notes.append(note_s)
+                except ImportError:
+                    vals = list(f_im.getdata())
+                    fin_vals = [v for v in vals if math.isfinite(v)]
+                    if not fin_vals:
+                        return "", 0, 0, 0, ["浮点图像不含有效有限像素，已跳过预览"]
+                    has_nonfinite = len(fin_vals) < len(vals)
+                    lo, hi = min(fin_vals), max(fin_vals)
+                    if hi <= lo:
+                        pix_u8 = [128 if math.isfinite(v) else 0 for v in vals]
+                        preview_notes.append("高动态范围/16-bit 图像为单一常数像素值，已以中灰预览")
+                    else:
+                        s_fac = 255.0 / (hi - lo)
+                        pix_u8 = [max(0, min(255, int(round((v - lo) * s_fac)))) if math.isfinite(v) else 0 for v in vals]
+                        note_s = "高动态范围/16-bit 图像已做线性对比度拉伸预览"
+                        if has_nonfinite:
+                            note_s += "（含 NaN/Inf 非有限像素，预览置黑）"
+                        preview_notes.append(note_s)
+                    im = _PILImage.new("L", f_im.size)
+                    im.putdata(pix_u8)
             w, h = im.size
             if max(w, h) > max_dim:
                 im = im.copy()
@@ -8439,12 +8510,16 @@ def _collect_visual_gallery(
                 extra_pages_needed.append((f_rel, 1, "cited_page"))
 
     omitted_extra_pages = 0
-    if extra_pages_needed and mirror_dir is not None:
+    if extra_pages_needed and mirror_dir is None:
+        omitted_extra_pages += len(extra_pages_needed)
+    elif extra_pages_needed and mirror_dir is not None:
         try:
             import fitz as _fitz
-
+        except ImportError:
+            omitted_extra_pages += len(extra_pages_needed)
+        else:
             if len(extra_pages_needed) > 20:
-                omitted_extra_pages = len(extra_pages_needed) - 20
+                omitted_extra_pages += len(extra_pages_needed) - 20
             by_pdf: dict[str, list[tuple[int, str]]] = defaultdict(list)
             for f_rel, pno, kind_tag in extra_pages_needed[:20]:
                 by_pdf[f_rel].append((pno, kind_tag))
@@ -8453,10 +8528,15 @@ def _collect_visual_gallery(
                 if src_pdf is None:
                     omitted_extra_pages += len(p_list)
                     continue
+                processed_in_pdf = 0
                 try:
                     with _fitz.open(src_pdf) as pdoc:
                         for pno, kind_tag in sorted(p_list):
-                            if not (1 <= pno <= len(pdoc)) or (f_rel, pno) in seen_pdf_pages:
+                            processed_in_pdf += 1
+                            if (f_rel, pno) in seen_pdf_pages:
+                                continue
+                            if not (1 <= pno <= len(pdoc)):
+                                omitted_extra_pages += 1
                                 continue
                             seen_pdf_pages.add((f_rel, pno))
                             try:
@@ -8490,9 +8570,7 @@ def _collect_visual_gallery(
                             except Exception:
                                 omitted_extra_pages += 1
                 except Exception:
-                    omitted_extra_pages += len(p_list)
-        except ImportError:
-            omitted_extra_pages += len(extra_pages_needed)
+                    omitted_extra_pages += max(0, len(p_list) - processed_in_pdf)
 
     # Priority 4: Standalone source image files from readonly_mirror
     img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
@@ -8979,6 +9057,30 @@ def _build_visual_html_report(
     import base64 as _b64
     import html as _html
 
+    # Build portable initial author-response map keyed by finding_key (no host paths!)
+    finding_keys_in_run = {
+        str(f.get("finding_key") or "")
+        for f in (bundle.get("findings") or [])
+        if isinstance(f, dict) and f.get("finding_key")
+    }
+    initial_responses: dict[str, dict[str, str]] = {}
+    for ar in (bundle.get("author_responses") or []):
+        if not isinstance(ar, dict):
+            continue
+        fk = str(ar.get("finding_key") or "").strip()
+        if not fk or (finding_keys_in_run and fk not in finding_keys_in_run):
+            continue
+        st_v = str(ar.get("author_status") or "").strip()
+        nt_v = str(ar.get("author_note") or "").strip()
+        if not st_v and not nt_v and ar.get("author_response"):
+            raw_r = str(ar.get("author_response") or "").strip()
+            if "：" in raw_r:
+                st_v, nt_v = [x.strip() for x in raw_r.split("：", 1)]
+            else:
+                st_v = raw_r
+        if st_v or nt_v:
+            initial_responses[fk] = {"status": st_v, "note": nt_v}
+
     # Keep client payload strictly portable (NO raw host absolute paths!)
     report_data = {
         "title": title,
@@ -9001,6 +9103,7 @@ def _build_visual_html_report(
         "gallery_notes": gallery_notes,
         "finding_to_gallery": finding_to_gallery,
         "findings": bundle.get("findings") or [],
+        "initial_responses": initial_responses,
         "passed_controls": [str(x) for x in (bundle.get("passed_controls") or [])],
         "retracted_notes": [str(x) for x in (bundle.get("retracted_notes") or [])],
         "limitations": [str(x) for x in (bundle.get("limitations") or [])],
@@ -9019,7 +9122,7 @@ def _build_visual_html_report(
     safe_json = _safe_inline_json(report_data)
 
     # Extract static JS separately so we can lock CSP script-src to its exact SHA-256 hash (no 'unsafe-inline'!)
-    script_body = """
+    script_body = r"""
 (function () {
   "use strict";
   const rawEl = document.getElementById("audit-report-data");
@@ -9298,13 +9401,242 @@ def _build_visual_html_report(
   });
   renderGallery();
 
-  // Findings Section
+  // Findings Section & Closed-Loop Offline Author Rebuttal State
+  const RESP_STORAGE_KEY = "sisu_audit_resp_v1:" + String(DATA.run_id || "default");
+  const STATUS_OPTIONS = [
+    { val: "", label: "未处理" },
+    { val: "已修改", label: "✓ 已修改" },
+    { val: "申诉-非错误", label: "↩ 申诉-非错误" },
+    { val: "待补原图", label: "📎 待补原图" },
+    { val: "确认保留", label: "📌 确认保留" },
+  ];
+  const respState = Object.create(null);
+
+  function loadRespState() {
+    const initMap = (DATA.initial_responses && typeof DATA.initial_responses === "object") ? DATA.initial_responses : null;
+    if (initMap) {
+      for (const k of Object.keys(initMap)) {
+        const it = initMap[k];
+        if (it && typeof it === "object") {
+          respState[k] = { status: String(it.status || ""), note: String(it.note || "") };
+        }
+      }
+    }
+    try {
+      const saved = window.localStorage.getItem(RESP_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === "object") {
+          for (const k of Object.keys(parsed)) {
+            const it = parsed[k];
+            if (it && typeof it === "object") {
+              respState[k] = { status: String(it.status || ""), note: String(it.note || "") };
+            }
+          }
+        }
+      }
+    } catch (_err) { /* ignore strict file:// storage restrictions */ }
+  }
+  let storageFailed = false;
+  function saveRespState() {
+    try {
+      const initMap = (DATA.initial_responses && typeof DATA.initial_responses === "object") ? DATA.initial_responses : null;
+      const out = {};
+      for (const k of Object.keys(respState)) {
+        const hasInit = Boolean(initMap && Object.prototype.hasOwnProperty.call(initMap, k));
+        if (respState[k] && (respState[k].status || respState[k].note || hasInit)) {
+          out[k] = { status: String(respState[k].status || ""), note: String(respState[k].note || "") };
+        }
+      }
+      window.localStorage.setItem(RESP_STORAGE_KEY, JSON.stringify(out));
+    } catch (_err) {
+      if (!storageFailed) {
+        storageFailed = true;
+        showToast("当前浏览器限制本地自动保存，关闭页面前请务必点击「导出回填 CSV」保存反馈！");
+      }
+    }
+  }
+  function respKeyFor(f) {
+    return String(f.finding_key || f.id || "");
+  }
+  function getResp(f) {
+    const k = respKeyFor(f);
+    if (!k) return { status: "", note: "" };
+    if (!Object.prototype.hasOwnProperty.call(respState, k) || !respState[k]) {
+      respState[k] = { status: "", note: "" };
+    }
+    return respState[k];
+  }
+  function hasResp(f) {
+    const r = getResp(f);
+    return Boolean((r.status && r.status.trim()) || (r.note && r.note.trim()));
+  }
+
+  let toastTimer = null;
+  const toastEl = document.getElementById("toast");
+  function showToast(msg) {
+    toastEl.textContent = String(msg || "");
+    toastEl.classList.add("show");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 4200);
+  }
+
+  function updateRespProgress() {
+    const done = findingsList.filter(f => hasResp(f)).length;
+    const total = findingsList.length;
+    const progEl = document.getElementById("resp-progress");
+    progEl.textContent = "已核验反馈 " + done + " / " + total;
+    progEl.className = "badge " + (total > 0 && done === total ? "badge-go" : done > 0 ? "badge-info" : "badge-muted");
+  }
+
+  function escapeCsvCell(val) {
+    let s = (val === undefined || val === null) ? "" : String(val);
+    if (s) {
+      const ch0 = s.charAt(0);
+      if (ch0 === "=" || ch0 === "+" || ch0 === "@" || ch0 === "\t" || ch0 === "\r") {
+        s = "'" + s;
+      } else if (ch0 === "-" && !/^-\d+(?:\.\d+)?(?:[eE][+-]?\d+)?%?$/.test(s.trim())) {
+        s = "'" + s;
+      }
+    }
+    if (/[",\r\n]/.test(s)) {
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
+  }
+
+  function buildRebuttalCsvText() {
+    const headers = ["疑点编号", "finding_key", "run_id", "原文具体位置", "判定结论", "作者处理", "作者说明"];
+    const lines = [headers.map(escapeCsvCell).join(",")];
+    findingsList.forEach(f => {
+      const r = getResp(f);
+      const row = [
+        f.id || "",
+        f.finding_key || "",
+        DATA.run_id || "",
+        f.location || "",
+        f.verdict || "",
+        r.status || "",
+        r.note || "",
+      ];
+      lines.push(row.map(escapeCsvCell).join(","));
+    });
+    return "\uFEFF" + lines.join("\r\n") + "\r\n";
+  }
+
+  function buildPointByPointMarkdown() {
+    const out = [];
+    out.push("# 逐条审查修改与核验回复（Point-by-Point Revision Log）");
+    out.push("");
+    out.push("- **文稿 / 项目**：" + (DATA.title || ""));
+    out.push("- **审查批次**：`" + (DATA.run_id || "") + "` ｜ **判定**：`" + dec + "`");
+    const doneCount = findingsList.filter(f => hasResp(f)).length;
+    out.push("- **反馈进度**：" + doneCount + " / " + findingsList.length + " 条已标注");
+    out.push("");
+    const groups = [
+      { title: "## 一、提交前必改项（确认错误 / 确认不一致）", items: findingsList.filter(f => f.verdict === "确认错误" || f.verdict === "确认不一致") },
+      { title: "## 二、建议核实与补证项（需原始数据核实）", items: findingsList.filter(f => f.verdict === "需原始数据核实") },
+      { title: "## 三、其余说明项（无法核实 / 其他）", items: findingsList.filter(f => f.verdict !== "确认错误" && f.verdict !== "确认不一致" && f.verdict !== "需原始数据核实") },
+    ];
+    groups.forEach(g => {
+      if (!g.items.length) return;
+      out.push(g.title);
+      out.push("");
+      g.items.forEach(f => {
+        const r = getResp(f);
+        const stLabel = r.status || "待处理";
+        out.push("### " + (f.id || "") + " [" + (f.severity || "中") + "危 · " + (f.verdict || "") + "] " + (f.category || ""));
+        if (f.location) out.push("- **定位**：" + f.location);
+        if (f.original_value) out.push("- **原文内容**：" + f.original_value);
+        if (f.description) out.push("- **审查发现**：" + f.description);
+        out.push("- **作者处理**：**" + stLabel + "**" + (r.note ? (" — " + r.note) : ""));
+        out.push("");
+      });
+    });
+    return out.join("\n");
+  }
+
+  const copyModal = document.getElementById("copy-modal");
+  const copyModalText = document.getElementById("copy-modal-text");
+  function openCopyModal(mdText) {
+    copyModalText.value = mdText;
+    copyModal.classList.add("open");
+    copyModalText.focus();
+    copyModalText.select();
+  }
+  document.getElementById("copy-modal-close").addEventListener("click", () => copyModal.classList.remove("open"));
+  document.getElementById("copy-modal-select").addEventListener("click", () => {
+    copyModalText.focus();
+    copyModalText.select();
+    showToast("已全选文本，请按 Cmd/Ctrl+C 复制");
+  });
+
+  document.getElementById("btn-export-csv").addEventListener("click", () => {
+    const csvText = buildRebuttalCsvText();
+    const safeRid = String(DATA.run_id || "audit").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 48);
+    const fname = "核查回填反馈_" + safeRid + ".csv";
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = el("a", { href: url, download: fname });
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    const filled = findingsList.filter(f => hasResp(f)).length;
+    showToast("已导出 " + fname + "（含 " + filled + " 条反馈）。放入本报告同目录后运行 /audit <路径> --recheck 即可自动读取并定向复审！");
+  });
+
+  document.getElementById("btn-copy-md").addEventListener("click", () => {
+    const mdText = buildPointByPointMarkdown();
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(mdText).then(
+        () => showToast("已复制逐条修改回复（Markdown），可直接粘贴到协作文档或期刊回复信！"),
+        () => openCopyModal(mdText)
+      );
+    } else {
+      openCopyModal(mdText);
+    }
+  });
+
+  let resetArmed = false;
+  let resetTimer = null;
+  const btnResetResp = document.getElementById("btn-reset-resp");
+  btnResetResp.addEventListener("click", () => {
+    if (!resetArmed) {
+      resetArmed = true;
+      btnResetResp.textContent = "再次点击确认清空";
+      btnResetResp.classList.add("btn-danger-arm");
+      if (resetTimer) clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => {
+        resetArmed = false;
+        btnResetResp.textContent = "清空本地草稿";
+        btnResetResp.classList.remove("btn-danger-arm");
+      }, 4000);
+      return;
+    }
+    resetArmed = false;
+    if (resetTimer) clearTimeout(resetTimer);
+    btnResetResp.textContent = "清空本地草稿";
+    btnResetResp.classList.remove("btn-danger-arm");
+    try { window.localStorage.removeItem(RESP_STORAGE_KEY); } catch (_err) {}
+    for (const k of Object.keys(respState)) { delete respState[k]; }
+    loadRespState();
+    updateRespProgress();
+    renderFindings();
+    showToast("已清空本地未导出反馈草稿。");
+  });
+
+  loadRespState();
+  updateRespProgress();
+
   const fFilterDefs = [
     { id: "all", label: "全部 (" + findingsList.length + ")" },
     { id: "confirmed", label: "确认错误/不一致" },
     { id: "need_raw", label: "需原始数据核实" },
     { id: "unverifiable", label: "无法核实" },
     { id: "high", label: "仅高危" },
+    { id: "todo", label: "未反馈" },
+    { id: "done", label: "已反馈" },
   ];
   fFilterDefs.forEach(fd => {
     const chip = el("button", { type: "button", class: "chip" + (fd.id === "all" ? " active" : "") }, fd.label);
@@ -9328,8 +9660,11 @@ def _build_visual_html_report(
       if (activeFindingFilter === "need_raw" && f.verdict !== "需原始数据核实") return false;
       if (activeFindingFilter === "unverifiable" && f.verdict !== "无法核实") return false;
       if (activeFindingFilter === "high" && f.severity !== "高") return false;
+      if (activeFindingFilter === "todo" && hasResp(f)) return false;
+      if (activeFindingFilter === "done" && !hasResp(f)) return false;
       if (findingQuery) {
-        const hay = [f.id, f.category, f.location, f.original_value, f.description, f.evidence, f.suggestion].join(" ").toLowerCase();
+        const r = getResp(f);
+        const hay = [f.id, f.category, f.location, f.original_value, f.description, f.evidence, f.suggestion, r.status, r.note].join(" ").toLowerCase();
         if (!hay.includes(findingQuery)) return false;
       }
       return true;
@@ -9380,6 +9715,61 @@ def _build_visual_html_report(
         kv.appendChild(box);
       });
       card.appendChild(kv);
+
+      // Inline Author Rebuttal / Verification Bar (closed-loop with --recheck!)
+      const curResp = getResp(f);
+      const rPanel = el("div", { class: "resp-panel" + (hasResp(f) ? " has-resp" : "") });
+      const rTop = el("div", { class: "resp-top" });
+      rTop.appendChild(el("span", { class: "resp-label" }, "作者核验反馈"));
+      const rChips = el("div", { class: "resp-chips" });
+      const printSum = el("div", { class: "resp-print-summary" });
+      function syncPrintSum() {
+        const rr = getResp(f);
+        if (rr.status || rr.note) {
+          printSum.textContent = "作者反馈：" + (rr.status || "已备注") + (rr.note ? (" — " + rr.note) : "");
+          rPanel.classList.add("has-resp");
+        } else {
+          printSum.textContent = "";
+          rPanel.classList.remove("has-resp");
+        }
+      }
+      STATUS_OPTIONS.forEach(opt => {
+        const b = el("button", {
+          type: "button",
+          class: "resp-chip" + (curResp.status === opt.val ? " active" : ""),
+          "data-status": opt.val,
+        }, opt.label);
+        b.addEventListener("click", () => {
+          const rr = getResp(f);
+          rr.status = opt.val;
+          rChips.querySelectorAll(".resp-chip").forEach(x => x.classList.toggle("active", x === b));
+          saveRespState();
+          syncPrintSum();
+          updateRespProgress();
+        });
+        rChips.appendChild(b);
+      });
+      rTop.appendChild(rChips);
+      rPanel.appendChild(rTop);
+
+      const noteIn = el("input", {
+        type: "text",
+        class: "resp-input",
+        placeholder: "填写修改位置、补充原图路径或申诉说明（自动保存在当前浏览器）…",
+      });
+      noteIn.value = curResp.note || "";
+      noteIn.addEventListener("input", () => {
+        const rr = getResp(f);
+        rr.note = noteIn.value;
+        saveRespState();
+        syncPrintSum();
+        updateRespProgress();
+      });
+      rPanel.appendChild(noteIn);
+      syncPrintSum();
+      rPanel.appendChild(printSum);
+      card.appendChild(rPanel);
+
       listEl.appendChild(card);
     });
   }
@@ -10218,8 +10608,152 @@ details.panel summary::-webkit-details-marker {{ display: none; }}
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius);
 }}
+.rebuttal-bar {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow);
+}}
+.rebuttal-actions {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}}
+.btn-danger-arm {{
+  background: var(--hold-bg);
+  border-color: var(--hold-bd);
+  color: var(--hold);
+}}
+.resp-panel {{
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}}
+.resp-panel.has-resp {{
+  background: #f8faff;
+  margin: 12px -10px -8px;
+  padding: 10px;
+  border-radius: 8px;
+  border-top: 1px solid var(--accent-bd);
+}}
+.resp-top {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}}
+.resp-label {{
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-3);
+}}
+.resp-chips {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}}
+.resp-chip {{
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  cursor: pointer;
+}}
+.resp-chip:hover {{ background: #f1f5f9; }}
+.resp-chip.active {{
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}}
+.resp-input {{
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--surface);
+}}
+.resp-input:focus {{
+  outline: 2px solid var(--accent-bd);
+  border-color: var(--accent);
+}}
+.resp-print-summary {{
+  display: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+}}
+.toast {{
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%) translateY(18px);
+  background: #0f172a;
+  color: #f8fafc;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-lg);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  z-index: 120;
+  max-width: min(92vw, 680px);
+}}
+.toast.show {{
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}}
+.copy-modal {{
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  background: rgba(15,23,42,0.65);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}}
+.copy-modal.open {{ display: flex; }}
+.copy-modal-card {{
+  background: var(--surface);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+  width: min(94vw, 760px);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}}
+.copy-modal-text {{
+  width: 100%;
+  height: 320px;
+  font-size: 12.5px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  resize: vertical;
+}}
 @media print {{
-  .topbar, .filter-bar, .lightbox, .pill-btn.p-fig {{ display: none !important; }}
+  .topbar, .filter-bar, .lightbox, .pill-btn.p-fig, .rebuttal-bar, .resp-top, .resp-input, .toast, .copy-modal {{ display: none !important; }}
+  .resp-panel:not(.has-resp) {{ display: none !important; }}
+  .resp-print-summary {{ display: block !important; }}
   body {{ background: #ffffff; }}
   .card, .finding-card, .fig-card {{ box-shadow: none; break-inside: avoid; }}
 }}
@@ -10284,7 +10818,18 @@ details.panel summary::-webkit-details-marker {{ display: none; }}
   <section class="section" id="findings">
     <div class="section-head">
       <h2 class="section-title">③ 审查发现与独立复算证据</h2>
-      <span class="section-sub">每条问题均可一键弹出对应图页对照核查</span>
+      <span class="section-sub">每条问题均可一键弹出对应图页对照，并直接在下方标注反馈导出供 --recheck 复审</span>
+    </div>
+    <div class="rebuttal-bar">
+      <div class="rebuttal-actions">
+        <span class="badge badge-muted" id="resp-progress">已核验反馈 0 / 0</span>
+        <span class="section-sub">批注自动保存在本地浏览器，导出 CSV 放回报告目录后执行 <code class="mono">/audit &lt;路径&gt; --recheck</code></span>
+      </div>
+      <div class="rebuttal-actions">
+        <button type="button" class="btn btn-accent" id="btn-export-csv">⬇ 导出回填 CSV（供 --recheck）</button>
+        <button type="button" class="btn btn-outline" id="btn-copy-md">📋 复制逐条修改回复（Markdown）</button>
+        <button type="button" class="btn btn-outline" id="btn-reset-resp">清空本地草稿</button>
+      </div>
     </div>
     <div class="filter-bar" id="finding-filters"></div>
     <div class="finding-list" id="finding-list"></div>
@@ -10317,6 +10862,21 @@ details.panel summary::-webkit-details-marker {{ display: none; }}
       <img id="lb-img" alt="图件预览">
     </div>
     <aside class="lb-side" id="lb-side"></aside>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="copy-modal" id="copy-modal" role="dialog" aria-modal="true" aria-label="复制逐条修改回复">
+  <div class="copy-modal-card">
+    <div class="section-head" style="margin-bottom:0">
+      <strong>逐条修改回复（Markdown）</strong>
+      <button type="button" class="btn btn-outline" id="copy-modal-close">关闭</button>
+    </div>
+    <textarea class="copy-modal-text mono" id="copy-modal-text" readonly></textarea>
+    <div class="rebuttal-actions" style="justify-content:flex-end">
+      <button type="button" class="btn btn-accent" id="copy-modal-select">全选文本（Cmd/Ctrl+C 复制）</button>
+    </div>
   </div>
 </div>
 
@@ -11527,6 +12087,17 @@ def cmd_preflight(args: argparse.Namespace) -> int:
 
         recheck_path = ""
         recheck_warning = ""
+        # Discover newest HTML-exported author feedback CSV (`核查回填反馈*.csv`) in out_dir (non-symlink regular file <=5MB)
+        html_feedback_csvs: list[Path] = []
+        if out_dir.is_dir():
+            for p_fb in out_dir.glob("核查回填反馈*.csv"):
+                try:
+                    if not p_fb.is_symlink() and p_fb.is_file() and p_fb.stat().st_size <= 5_000_000:
+                        html_feedback_csvs.append(p_fb)
+                except OSError:
+                    continue
+            html_feedback_csvs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
         # Pick the NEWER round between latest-complete.json and latest-partial.json (by bundle & tracking mtime! Fixes R3-P1-2)
         round_candidates: list[tuple[float, Path, bool]] = []
         for ptr_name, direct_name, is_p, track_pair in (
@@ -11565,14 +12136,51 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             _, prev_bundle, prev_is_partial = round_candidates[0]
 
         if prev_bundle is not None:
+            prev_run_id = ""
+            try:
+                prev_run_id = str(json.loads(prev_bundle.read_text(encoding="utf-8")).get("run_id") or "").strip()
+            except Exception:
+                prev_run_id = ""
             cand_pair = (
                 ("核查追踪表_阶段性草稿.xlsx", "核查发现清单_阶段性草稿.csv")
                 if prev_is_partial
                 else ("核查追踪表.xlsx", "核查发现清单.csv")
             )
-            existing_tracks = [str(out_dir / nm) for nm in cand_pair if (out_dir / nm).exists()]
+            # Only auto-discover HTML feedback CSVs whose run_id matches prev_bundle; warn on stale CSVs!
+            import io as _io
+
+            matched_html_csvs: list[Path] = []
+            skipped_html_warnings: list[str] = []
+            for p_fb in html_feedback_csvs:
+                try:
+                    raw_fb, _, _ = _read_text_with_encoding(p_fb)
+                    fb_rids = {
+                        str(r.get("run_id") or "").strip()
+                        for r in csv.DictReader(_io.StringIO(raw_fb))
+                        if str(r.get("run_id") or "").strip()
+                    }
+                    if prev_run_id and fb_rids and prev_run_id not in fb_rids:
+                        skipped_html_warnings.append(
+                            f"已跳过历史批次反馈文件 {p_fb.name}（批次 {sorted(fb_rids)[0]} != 当前复核基线 {prev_run_id}）"
+                        )
+                        continue
+                    matched_html_csvs.append(p_fb)
+                except (OSError, ValueError, csv.Error):
+                    continue
+
+            # Order all candidate tracking sources for this round newest-mtime FIRST so newer author edits ALWAYS win!
+            track_candidates: list[Path] = []
+            if matched_html_csvs:
+                track_candidates.append(matched_html_csvs[0])
+            for nm in cand_pair:
+                p_tr = out_dir / nm
+                if p_tr.exists():
+                    track_candidates.append(p_tr)
+            track_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            existing_tracks = [str(p) for p in track_candidates]
             track1 = existing_tracks[0] if len(existing_tracks) >= 1 else ""
             track2 = existing_tracks[1] if len(existing_tracks) >= 2 else ""
+            track3 = existing_tracks[2] if len(existing_tracks) >= 3 else ""
             rc_rec, rec_data = _call_sub(
                 cmd_recheck_diff,
                 argparse.Namespace(
@@ -11580,12 +12188,15 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                     prev_bundle=str(prev_bundle),
                     csv=track1,
                     csv2=track2,
+                    csv3=track3,
                     note=args.note or "",
                     out=str(run_dir),
                 ),
             )
             if rc_rec == 0:
                 recheck_path = str(rec_data.get("recheck_context_path") or "")
+                if skipped_html_warnings:
+                    recheck_warning = "；".join(skipped_html_warnings)
             else:
                 recheck_warning = str(rec_data.get("error") or f"recheck-diff exited with code {rc_rec}")
 
@@ -11791,6 +12402,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--prev-bundle", required=True)
     p_rec.add_argument("--csv", default="")
     p_rec.add_argument("--csv2", default="")
+    p_rec.add_argument("--csv3", default="")
     p_rec.add_argument("--note", default="")
     p_rec.add_argument("--out", default="")
 
