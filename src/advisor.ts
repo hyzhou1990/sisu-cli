@@ -343,11 +343,14 @@ export async function advisorCommand(
     if (parsed.asJson) return JSON.stringify(body, null, 2)
     const comp = body.account?.capabilities?.computer || {}
     const plan = body.account?.capabilities?.plan || {}
+    const eng = body.usage?.engineering || {}
     const bal = body.usage?.balance || {}
+    const engOk = typeof eng.credits_left === 'number' && eng.credits_left > 0
     return [
-      `gateway  ${body.ok ? 'ok' : 'down'} (in_flight ${body.in_flight ?? 0}/${body.max_concurrent ?? '?'})`,
-      `plan     ${plan.tier || 'unknown'} (signed_in=${Boolean(body.account?.signed_in)})`,
-      `credits  ${comp.out_of_credits ? 'OUT OF CREDITS (enable top-up on web)' : 'available'}${bal.credits !== undefined ? ` (balance=${bal.credits})` : ''}`,
+      `gateway      ${body.ok ? 'ok' : 'down'} (in_flight ${body.in_flight ?? 0}/${body.max_concurrent ?? '?'})`,
+      `plan         ${plan.tier || 'unknown'} (signed_in=${Boolean(body.account?.signed_in)})`,
+      `engineering  ${engOk ? `available (${eng.credits_left}/${eng.credits_total}, ${eng.percent_left ?? '?'}% left)` : 'unavailable'}`,
+      `cloud        ${comp.out_of_credits ? 'out of credits' : 'available'}${bal.credits !== undefined ? ` (balance=${bal.credits})` : ''}`,
     ].join('\n')
   }
 

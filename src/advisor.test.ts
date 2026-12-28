@@ -95,7 +95,8 @@ describe('advisor CLI & TUI integration', () => {
     expect(mOut).toContain('High-cost allowed: yes')
 
     const sOut = await advisorCommand(['status'], http)
-    expect(sOut).toContain('gateway  ok')
+    expect(sOut).toContain('gateway')
+    expect(sOut).toContain('ok')
     expect(sOut).toContain('available')
     expect(calls).toEqual([
       'https://sisu.example.com/api/advisor/models',
