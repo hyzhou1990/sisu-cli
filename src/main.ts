@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createRequire } from 'module'
+import { advisorCommand } from './advisor'
 import {
   execCommand,
   listConversationsCommand,
@@ -62,6 +63,7 @@ Usage:
   sisu -p "<prompt>"          headless local-agent turn (alias of exec)
   sisu models
   sisu model <name>
+  sisu advisor [models|status] [--role <r>] [--model <m>] "<prompt>"
   sisu history
   sisu thread <conversation-id>
   sisu training --on|--off
@@ -247,6 +249,10 @@ export async function runCli(
   if (command === 'model') {
     const name = args.find((item) => !item.startsWith('--')) || ''
     process.stdout.write(`${await setModelCommand(name, http)}\n`)
+    return 0
+  }
+  if (command === 'advisor' || command === '/advisor') {
+    process.stdout.write(`${await advisorCommand(args, http)}\n`)
     return 0
   }
   if (command === 'remote-control' || command === 'remote') {

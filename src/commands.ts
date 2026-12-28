@@ -2,6 +2,7 @@ import { spawn } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import { defaultHttp, errorDetail, HttpClient, authHeaders } from './http'
+import { advisorFromSlashPrompt, isAdvisorSlashPrompt } from './advisor'
 import { SisuClientKind } from './client'
 import { createLaunchStubModel } from './runtime/loop'
 import {
@@ -343,6 +344,14 @@ export async function execCommand(
 ): Promise<{ conversationId: string; text: string }> {
   const text = prompt.trim()
   if (!text) throw new Error('prompt is required')
+  if (isAdvisorSlashPrompt(text)) {
+    const advisorText = await advisorFromSlashPrompt(
+      text,
+      { conversationId: options.conversationId },
+      http,
+    )
+    return { conversationId: options.conversationId || '', text: advisorText }
+  }
   const stub = Boolean(options.stub || process.env.SISU_RUNTIME_STUB === '1')
   const cwd = options.cwd || process.cwd()
   if (!stub) requireAuth()

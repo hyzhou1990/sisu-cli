@@ -8,6 +8,7 @@ import type { HttpClient } from '../http'
 import { grokBuildRoot } from './suite'
 import { openaiCompatUrl } from './adapter'
 import { syncPaperAuditAssets } from './auditAssets'
+import { syncAdvisorAssets } from './advisorAssets'
 
 const SCRATCH_DIRS = ['sessions', 'worktrees', 'hooks', 'logs'] as const
 
@@ -105,6 +106,10 @@ export function writeSisuGrokConfig(): string {
     const auditSync = syncPaperAuditAssets(getSisuHome(), engine)
     if (!auditSync.synced) {
       process.stderr.write(`[sisu] warning: /audit assets sync skipped (${auditSync.reason || 'unknown'})\n`)
+    }
+    const advisorSync = syncAdvisorAssets(getSisuHome(), engine)
+    if (!advisorSync.synced) {
+      process.stderr.write(`[sisu] warning: /advisor assets sync skipped (${advisorSync.reason || 'unknown'})\n`)
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
