@@ -4557,6 +4557,415 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         for req_id in ("lb-compare-toggle", "lb-compare-select", "lb-sync-toggle", "lb-swap", "lb-pane-a", "lb-pane-b", "lb-img-b"):
             self.assertIn(req_id, ids)
 
+    def test_pr53_journal_precheck_retraction_and_multimodal_e2e(self) -> None:
+        """PR #53 regression & 5-modality E2E stress test:
+        1. Section & long qualifier bracketed citations (`第3页（main.pdf 第2节）`, `Supplementary Table 1, left`)
+        2. 5-modality package (Manuscript.docx + Source_Data.xlsx + Raw_WB_16bit.tif + analysis.R + Supplement.pdf):
+           - Offline citation integrity (orphan [6], uncited [2], gap [3], duplicate DOI)
+           - 7-domain Nature/Science/Cell Reporting Summary readiness
+           - Writing hygiene (TODO placeholder, 'data not shown', bare 'representative blot' without n)
+        3. Mocked opt-in `--online-verify` Crossref DOI & PubMed PMID retraction detection (`retracted_count == 2`)
+        4. HTML report renders `journal-precheck-panel`, passes exact SHA-256 CSP + DOM IDs + BagIt `verify-bag` + 16-bit TIFF preview!
+        """
+        import base64 as _b64
+        import hashlib as _hl
+        import io as _io
+        import re as _re
+        from unittest import mock as _mock
+        import fitz
+        import numpy as _np
+        import openpyxl
+        from docx import Document as _DocxDoc
+        from PIL import Image
+
+        # 1. Section & long-qualifier bracketed citations
+        multi_mf = [{"rel_path": "main.pdf", "ext": ".pdf"}, {"rel_path": "supp.pdf", "ext": ".pdf"}]
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "第3页（main.pdf 第2节）与第7页（supp.pdf 第4节）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 7)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "第3页（main.pdf Supplementary Table 1, left）与第7页（supp.pdf 表2）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 7)],
+        )
+
+        # 2. Build realistic 5-modality submission package
+        pkg = self.base / "pr53_multimodal"
+        pkg.mkdir()
+
+        # 2a. Manuscript.docx
+        mdoc = _DocxDoc()
+        mdoc.add_heading("Multimodal Pre-Submission Audit Study", level=1)
+        mdoc.add_paragraph(
+            "All experiments used n = 6 biological replicates across three independent experiments. "
+            "Statistical comparisons used two-sided Mann-Whitney U tests with Benjamini-Hochberg FDR correction. "
+            "This study was approved by the institutional IRB (Protocol No. IRB-2026-019; NCT05123456). "
+            "Samples were randomized and investigators were blinded with pre-specified exclusion criteria. "
+            "Data Availability: Source Data are deposited under GSE998877. "
+            "Code Availability: Custom code is available at https://github.com/example/study-repo. "
+            "Competing Interests: The authors declare no competing interests. Funding: Grant No. 2026-001."
+        )
+        mdoc.add_paragraph(
+            "As previously reported [1, 4] and extended in [6] (95% CI [12, 45]), binding improved markedly (data not shown). "
+            "Figure 2 shows a representative blot of target expression. "
+            "Is it stable? Yes, todo en orden. "
+            "TODO: verify final table legend before submission. "
+            "（doi:10.1038/nature12968，但我们未发表的数据显示该蛋白在肝癌中显著上调） "
+            "Dataset DOI: 10.5281/zenodo.3509134."
+        )
+        mdoc.add_paragraph("References")
+        mdoc.add_paragraph("[1] Alpha et al. Nature 2024. doi:10.1038/nature12968 PMID: 38123456")
+        mdoc.add_paragraph("[2] Retraction Notice. Nature 2024. doi:10.1038/nature13598")
+        mdoc.add_paragraph("[4] Gamma et al. Cell 2025. doi:10.1038/nature12968")
+        mdoc.save(pkg / "Manuscript.docx")
+
+        # 2b. Source_Data.xlsx
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Fig1_Data"
+        ws.append(["Group", "Value"])
+        for g_lbl, v in [("Ctrl", 10.2), ("Ctrl", 11.4), ("Treat", 22.1), ("Treat", 23.5)]:
+            ws.append([g_lbl, v])
+        wb.save(pkg / "Source_Data.xlsx")
+
+        # 2c. Raw_WB_16bit.tif
+        grad16 = _np.linspace(1200, 58000, 128 * 128, dtype=_np.uint16).reshape(128, 128)
+        Image.fromarray(grad16).save(pkg / "Raw_WB_16bit.tif", format="TIFF")
+
+        # 2d. analysis.R
+        (pkg / "analysis.R").write_text("df <- read.csv('Source_Data.csv')\nwilcox.test(df$a, df$b)\n", encoding="utf-8")
+
+        # 2e. Supplement.pdf
+        sdoc = fitz.open()
+        sdoc.new_page(width=595, height=842).insert_text((50, 70), "Supplementary Information\nPage 1 overview.")
+        sdoc.new_page(width=595, height=842).insert_text((50, 70), "Supplementary Figure S1\nPage 2 blot details.")
+        sdoc.save(pkg / "Supplement.pdf")
+        sdoc.close()
+
+        # Run full offline preflight (ZERO network calls!)
+        pf = json.loads(self._run_tool("preflight", "--root", str(pkg), "--run-id", "pr53-e2e-1", "--dpi", "100").stdout)
+        self.assertTrue(pf["ok"])
+        scan = json.loads(Path(pf["scan_summary_path"]).read_text(encoding="utf-8"))
+        self.assertFalse(scan["online_verification"]["enabled"])
+        jp = scan["journal_precheck"]
+        self.assertTrue(jp["advisory_only"])
+        cit = jp["citations"]
+        self.assertEqual(cit["checked_reference_lists"], 1)
+        # 95% CI [12, 45] MUST NOT be flagged as orphan citations 12 & 45!
+        self.assertEqual(cit["orphan_citations"][0]["cited_missing"], [6])
+        self.assertEqual(cit["uncited_references"][0]["uncited_numbers"], [2])
+        self.assertEqual(cit["numbering_gaps"][0]["missing_numbers"], [3])
+        self.assertEqual(len(cit["duplicate_dois"]), 1)
+        # P0-2 privacy gate: Chinese prose after DOI MUST NEVER be captured into DOIs!
+        self.assertIn("10.1038/nature12968", cit["dois"])
+        self.assertIn("10.5281/zenodo.3509134", cit["dois"])
+        self.assertTrue(all(d.isascii() and "肝癌" not in d for d in cit["dois"]), f"Non-ASCII prose leaked into DOIs: {cit['dois']}")
+        self.assertIn("38123456", cit["pmids"])
+
+        # All 7 Reporting Summary domains disclosed cleanly!
+        rs_map = {r["id"]: r["status"] for r in jp["reporting_summary"]}
+        self.assertEqual(len(rs_map), 7)
+        for dom in ("sample_size_replicates", "statistical_rigor", "ethics_compliance", "bias_controls", "data_availability", "code_availability", "coi_funding"):
+            self.assertEqual(rs_map[dom], "disclosed", f"Domain {dom} expected disclosed: {jp['reporting_summary']}")
+
+        # P1-3 negative FP test + Round-2 CJK-adjacent & capitalized phrase positive recall tests!
+        neg_jp = pa._scan_journal_precheck(
+            [{"file": "Neg.pdf", "type": "pdf", "pages": [{"page": 1, "text": "Affiliation: Stockholm University. Airborne particles studied with t-test. Supported by Figure 2. Is it stable? Todo bien."}]}],
+            [],
+            {},
+        )
+        neg_rs = {r["id"]: r for r in neg_jp["reporting_summary"]}
+        self.assertEqual(neg_rs["ethics_compliance"]["status"], "not_detected", neg_rs["ethics_compliance"])
+        self.assertEqual(neg_rs["coi_funding"]["status"], "not_detected", neg_rs["coi_funding"])
+        self.assertEqual(neg_rs["statistical_rigor"]["status"], "partial", neg_rs["statistical_rigor"])
+        self.assertEqual(neg_jp["writing_hygiene"]["unresolved_placeholders_total"], 0, neg_jp["writing_hygiene"])
+
+        # Round-2/3 isolated per-string recall tests (unmasked!) + wrapped DOI truncation detection!
+        for sample_txt, dom_id, exp_tag in (
+            ("经IRB批准", "ethics_compliance", "伦理审批"),
+            ("注册号为NCT05123456", "ethics_compliance", "注册/批件编号"),
+            ("Ethics Committee approved", "ethics_compliance", "伦理审批"),
+            ("Institutional Review Board approved", "ethics_compliance", "伦理审批"),
+            ("Informed consent was obtained", "ethics_compliance", "伦理审批"),
+            ("Protocol No. 2026-9", "ethics_compliance", "注册/批件编号"),
+            ("采用ANOVA分析", "statistical_rigor", "具体检验方法"),
+            ("Student's t test", "statistical_rigor", "具体检验方法"),
+            ("采用FDR校正", "statistical_rigor", "单双侧/多重校正"),
+            ("Two-sided test", "statistical_rigor", "单双侧/多重校正"),
+            ("存放于GSE998877数据库", "data_availability", "公共库编号/仓储"),
+            ("uploaded to figshare", "data_availability", "公共库编号/仓储"),
+            ("supported by grants from the NIH", "coi_funding", "基金资助声明"),
+            ("Funding:NSFC 123", "coi_funding", "基金资助声明"),
+        ):
+            r_iso = pa._scan_journal_precheck([{"file": "Iso.pdf", "type": "pdf", "pages": [{"page": 1, "text": sample_txt}]}], [], {})
+            iso_map = {r["id"]: r["matched_terms"] for r in r_iso["reporting_summary"]}
+            self.assertIn(exp_tag, iso_map[dom_id], f"Failed isolated recall for {sample_txt!r}: {iso_map[dom_id]}")
+
+        wrap_jp = pa._scan_journal_precheck(
+            [{
+                "file": "Wrap.pdf",
+                "type": "pdf",
+                "pages": [{
+                    "page": 1,
+                    "text": (
+                        "参见10.1038/nature12968；doi:10.1038/nature12968;PMID:24476887\n"
+                        "Hyphen wrap: 10.1038/s41586-\n024-99999-z.\n"
+                        "Dot wrap: 10.1016/j.cell.2024.\n01.001\n"
+                        "Pre-hyphen wrap: 10.1038/s41586\n-024-99999-z\n"
+                        "Nonexistent: 10.9999/does-not-exist."
+                    ),
+                }],
+            }],
+            [],
+            {},
+        )
+        self.assertIn("10.1038/nature12968", wrap_jp["citations"]["dois"])
+        self.assertIn("10.1038/s41586-024-99999-z", wrap_jp["citations"]["dois"])
+        self.assertNotIn("10.1038/nature12968;pmid:24476887", wrap_jp["citations"]["dois"])
+        self.assertIn("24476887", wrap_jp["citations"]["pmids"])
+        self.assertIn("10.1016/j.cell.2024", wrap_jp["citations"]["possibly_truncated_dois"])
+        self.assertIn("10.1038/s41586", wrap_jp["citations"]["possibly_truncated_dois"])
+        self.assertNotIn("10.1038/s41586-024-99999-z", wrap_jp["citations"]["possibly_truncated_dois"])
+
+        # 4 wrapped-tail blocker cases MUST be flagged truncated, while 3 reverse cases MUST NOT be flagged!
+        for pos_txt, exp_doi in (
+            ("10.1016/j.cell.2024.01.\n001.", "10.1016/j.cell.2024.01"),
+            ("10.1016/j.cell.2024.01.\n001. Epub 2024", "10.1016/j.cell.2024.01"),
+            ("10.1016/j.cell.2024.\n01.001, accessed", "10.1016/j.cell.2024"),
+            ("10.1016/j.cell.2024.\n01.001。参见", "10.1016/j.cell.2024"),
+        ):
+            r_pos = pa._scan_journal_precheck([{"file": "P.pdf", "type": "pdf", "pages": [{"page": 1, "text": pos_txt}]}], [], {})
+            self.assertIn(exp_doi, r_pos["citations"]["possibly_truncated_dois"], f"Expected truncated flag on {pos_txt!r}")
+        for rev_txt, rev_doi in (
+            ("10.9999/fake-a\n(2) B. 2024.", "10.9999/fake-a"),
+            ("10.9999/fake-b\n10.1038/next-doi", "10.9999/fake-b"),
+            ("10.9999/fake-c\nPMID:24476887", "10.9999/fake-c"),
+        ):
+            r_rev = pa._scan_journal_precheck([{"file": "R.pdf", "type": "pdf", "pages": [{"page": 1, "text": rev_txt}]}], [], {})
+            self.assertNotIn(rev_doi, r_rev["citations"]["possibly_truncated_dois"], f"Must NOT flag truncated on {rev_txt!r}")
+
+        # Fake DOIs in an ordinary numbered reference list with trailing text MUST NOT be flagged as truncated (all 3 -> not_found)!
+        fake_list_jp = pa._scan_journal_precheck(
+            [{
+                "file": "FakeRefs.pdf",
+                "type": "pdf",
+                "pages": [{
+                    "page": 1,
+                    "text": (
+                        "References\n"
+                        "[1] A. 2024. doi:10.9999/fake-one.\n"
+                        "[2] B. 10.9999/fake-two\n"
+                        "[3] C. 10.9999/fake-three.\n"
+                        "Acknowledgements: thank you."
+                    ),
+                }],
+            }],
+            [],
+            {},
+        )
+        self.assertEqual(fake_list_jp["citations"]["possibly_truncated_dois"], [], fake_list_jp["citations"])
+
+        import urllib.error as _uerr
+        class _FakeResp:
+            def __init__(self, payload_obj) -> None:
+                self._b = json.dumps(payload_obj).encode("utf-8")
+                self.status = 200
+            def read(self) -> bytes:
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        # Verify wrapped DOIs return `possibly_truncated` (not_found_count=0) while real nonexistent DOIs return `not_found`!
+        def _fake_urlopen_wrap_and_404(req, timeout=5):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "api.crossref.org/works/" in u:
+                raise _uerr.HTTPError(u, 404, "Not Found", {}, None)
+            if "doi.org/doiRA/" in u:
+                return _FakeResp([{"DOI": "x", "status": "DOI does not exist"}])
+            return _FakeResp({"result": {}})
+
+        with _mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_wrap_and_404):
+            ov_fake3 = pa._run_opt_in_online_accession_verify({"urls": [], "valid_accessions": []}, {}, journal_precheck=fake_list_jp)
+        self.assertEqual(ov_fake3["not_found_count"], 3, f"All 3 fake DOIs in reference list must be not_found: {ov_fake3}")
+
+        with _mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_wrap_and_404):
+            ov_w = pa._run_opt_in_online_accession_verify(
+                {"urls": [], "valid_accessions": []},
+                {},
+                journal_precheck={
+                    "citations": {
+                        "doi_files": {
+                            "10.1016/j.cell.2024": ["Wrap.pdf"],
+                            "10.1038/s41586": ["Wrap.pdf"],
+                            "10.9999/does-not-exist": ["Wrap.pdf"],
+                        },
+                        "possibly_truncated_dois": wrap_jp["citations"]["possibly_truncated_dois"],
+                        "pmid_files": {},
+                    }
+                },
+            )
+        w_by_id = {c["id"]: c for c in ov_w["checked"]}
+        self.assertEqual(w_by_id["10.1016/j.cell.2024"]["status"], "possibly_truncated")
+        self.assertEqual(w_by_id["10.1038/s41586"]["status"], "possibly_truncated")
+        self.assertEqual(w_by_id["10.9999/does-not-exist"]["status"], "not_found")
+        self.assertEqual(ov_w["not_found_count"], 1, f"Only real nonexistent DOI may count in not_found_count: {ov_w}")
+
+        # Writing hygiene catches TODO (NOT `stable?` or lowercase `todo`), 'data not shown', and bare 'representative blot'
+        hyg = jp["writing_hygiene"]
+        self.assertEqual(hyg["unresolved_placeholders_total"], 1, hyg["unresolved_placeholders"])
+        self.assertGreaterEqual(hyg["data_not_shown_total"], 1)
+        self.assertGreaterEqual(hyg["representative_without_n_total"], 1)
+
+        # 3. Recorded Crossref / DataCite / PubMed payloads:
+        # - Retracted paper `10.1038/nature12968` carries `updated-by: [{type: retraction}]` -> MUST be retracted=True!
+        # - Retraction NOTICE `10.1038/nature13598` carries `update-to: [{type: retraction}]` -> MUST NOT be flagged retracted!
+        # - DataCite Zenodo DOI `10.5281/zenodo.3509134` returns 404 on Crossref + RA=DataCite on doiRA -> MUST NOT be not_found!
+        def _fake_urlopen(req, timeout=5):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            assert u.isascii(), f"Non-ASCII URL leaked outbound: {u}"
+            if "api.crossref.org/works/" in u:
+                if "nature12968" in u:
+                    return _FakeResp({"message": {"type": "journal-article", "updated-by": [{"type": "retraction", "DOI": "10.1038/nature13598"}]}})
+                if "nature13598" in u:
+                    return _FakeResp({"message": {"type": "journal-article", "update-to": [{"type": "retraction", "DOI": "10.1038/nature12968"}]}})
+                if "zenodo" in u:
+                    raise _uerr.HTTPError(u, 404, "Not Found", {}, None)
+                return _FakeResp({"message": {"type": "journal-article"}})
+            if "doi.org/doiRA/" in u:
+                if "zenodo" in u:
+                    return _FakeResp([{"DOI": "10.5281/zenodo.3509134", "RA": "DataCite"}])
+                return _FakeResp([{"DOI": "x", "status": "DOI does not exist"}])
+            if "db=pubmed" in u:
+                return _FakeResp({"result": {"38123456": {"uid": "38123456", "pubtype": ["Journal Article", "Retracted Publication"]}}})
+            if "db=gds" in u:
+                return _FakeResp({"esearchresult": {"count": "1"}})
+            return _FakeResp({"protocolSection": {}})
+
+        with _mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            ov = pa._run_opt_in_online_accession_verify(scan["documents"], scan["tabular"], journal_precheck=jp)
+        self.assertTrue(ov["enabled"])
+        self.assertEqual(ov["retracted_count"], 2, ov)
+        self.assertEqual(ov["not_found_count"], 0, f"DataCite Zenodo DOI must NOT inflate not_found_count: {ov}")
+        by_id = {c["id"]: c for c in ov["checked"]}
+        self.assertTrue(by_id["10.1038/nature12968"]["retracted"])
+        self.assertFalse(by_id["10.1038/nature13598"]["retracted"], "Retraction NOTICE must not be flagged as a retracted paper!")
+        self.assertEqual(by_id["10.5281/zenodo.3509134"]["status"], "non_crossref_ra")
+        self.assertEqual(by_id["10.5281/zenodo.3509134"]["ra"], "DataCite")
+        self.assertTrue(by_id["38123456"]["retracted"])
+
+        # Round-2 doiRA timeout test: Crossref 404 + doiRA timeout MUST go to `errors`, NEVER `not_found`!
+        def _fake_urlopen_ra_timeout(req, timeout=5):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "api.crossref.org/works/" in u:
+                raise _uerr.HTTPError(u, 404, "Not Found", {}, None)
+            if "doi.org/doiRA/" in u:
+                raise TimeoutError("doiRA timed out")
+            return _FakeResp({"result": {}})
+
+        with _mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_ra_timeout):
+            ov_to = pa._run_opt_in_online_accession_verify(
+                {"urls": [], "valid_accessions": []},
+                {},
+                journal_precheck={"citations": {"doi_files": {"10.5281/zenodo.3509134": ["M.docx"]}, "pmid_files": {}}},
+            )
+        self.assertEqual(ov_to["not_found_count"], 0, f"doiRA timeout must NOT count as not_found: {ov_to}")
+        self.assertTrue(any("doiRA lookup failed" in e for e in ov_to["errors"]), ov_to)
+
+        # Round-2 HTML completeness check with ov.enabled=True (retracted + not_found + non_crossref + truncated + errors!)
+        ov_html_path = self.base / "pr53_ov_html.html"
+        pa._build_visual_html_report(
+            ov_html_path,
+            title="OV Panel Test",
+            decision_code="FIX",
+            decision_banner="Fix",
+            summary_text="Summary",
+            run_id="ov-test",
+            release_tag="r1",
+            generated_at_utc="2026-12-28T00:00:00Z",
+            is_partial=False,
+            manifest={"files": []},
+            bundle={
+                "counts": {},
+                "integrity": {"ok": True, "checked_files": 1},
+                "findings": [],
+                "journal_precheck": jp,
+                "online_verification": {
+                    "enabled": True,
+                    "checked_count": 3,
+                    "not_found_count": 1,
+                    "retracted_count": 1,
+                    "total_doi": 15,
+                    "truncated": True,
+                    "truncation_reason": "DOI 共 15 个仅核验前 10 个",
+                    "checked": [
+                        {"kind": "DOI", "id": "10.1038/nature12968", "exists": True, "retracted": True, "status": "retracted"},
+                        {"kind": "DOI", "id": "10.9999/fake-doi", "exists": False, "retracted": False, "status": "not_found"},
+                        {"kind": "DOI", "id": "10.5281/zenodo.3509134", "exists": True, "retracted": False, "status": "non_crossref_ra", "ra": "DataCite"},
+                    ],
+                    "errors": ["DOI 10.1000/rate-limit: HTTP 429"],
+                },
+            },
+            backbone={"source": "deterministic", "core_thesis": "Test", "key_architecture": [], "key_chains": [], "sections": []},
+            gallery_items=[],
+            finding_to_gallery={},
+            gallery_notes=[],
+        )
+        ov_html_txt = ov_html_path.read_text(encoding="utf-8")
+        ov_data = json.loads(_re.search(r'<script id="audit-report-data" type="application/json">(.*?)</script>', ov_html_txt, _re.S).group(1))
+        self.assertTrue(ov_data["online_verification"]["enabled"])
+        self.assertEqual(ov_data["online_verification"]["retracted_count"], 1)
+        self.assertEqual(ov_data["online_verification"]["not_found_count"], 1)
+        self.assertTrue(ov_data["online_verification"]["truncated"])
+        self.assertEqual(len(ov_data["online_verification"]["errors"]), 1)
+        for js_lbl in ("在线核验汇总", "【撤稿警报】", "[在线未检出]", "[非 Crossref DOI]", "[在线核验上限截断]", "[在线核验请求失败]"):
+            self.assertIn(js_lbl, ov_html_txt)
+
+        # 4. Export official report + HTML + verify BagIt + CSP + DOM IDs + journal_precheck embedding
+        f_json = self.base / "pr53_findings.json"
+        f_json.write_text(json.dumps({
+            "run_id": "pr53-e2e-1",
+            "manifest_fingerprint": pf["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "title": "PR53 Multimodal Pre-Submission Audit",
+            "audit_completed": True,
+            "overall_conclusion": "Found citation gap & draft TODO placeholder.",
+            "findings": [{
+                "id": "A-01",
+                "severity": "中",
+                "verdict": "确认不一致",
+                "verification_status": "verified",
+                "category": "引文编号",
+                "location": "Manuscript.docx / Supplement.pdf 第1页",
+                "original_value": "[6]",
+                "description": "Orphan citation [6] missing from References",
+                "evidence": "References contain [1, 2, 4]",
+                "suggestion": "Renumber references sequentially",
+            }],
+            "coverage": [
+                {"item": "Manuscript.docx", "source_files": "Manuscript.docx", "status": "已核查，发现明确错误或不一致", "note": "ok"},
+                {"item": "Source_Data.xlsx", "source_files": "Source_Data.xlsx", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "Raw_WB_16bit.tif", "source_files": "Raw_WB_16bit.tif", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "analysis.R", "source_files": "analysis.R", "status": "已核查，未发现明确错误", "note": "ok"},
+                {"item": "Supplement.pdf", "source_files": "Supplement.pdf", "status": "已核查，未发现明确错误", "note": "ok"},
+            ],
+            "passed_controls": ["Source_Data.xlsx intact", "Raw_WB_16bit.tif preview normalized"],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        exp = json.loads(self._run_tool("export-report", "--findings", str(f_json), "--manifest", pf["manifest_path"], "--out-dir", pf["out_dir"], "--clean").stdout)
+        self.assertTrue(exp["ok"] and exp["published"])
+        html_txt = Path(exp["html_path"]).read_text(encoding="utf-8")
+        js_body = _re.search(r"<script>(.*?)</script>", html_txt, _re.S).group(1)
+        dig = _b64.b64encode(_hl.sha256(js_body.encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"script-src 'sha256-{dig}'", html_txt)
+        data = json.loads(_re.search(r'<script id="audit-report-data" type="application/json">(.*?)</script>', html_txt, _re.S).group(1))
+        self.assertEqual(len(data["journal_precheck"]["reporting_summary"]), 7)
+        self.assertTrue(any("Raw_WB_16bit.tif" in g["file"] and g["data_uri"].startswith("data:image/") for g in data["gallery"]))
+        self.assertEqual(self._run_tool("verify-bag", "--release-dir", exp["release_dir"], "--root", str(pkg)).returncode, 0)
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr53-e2e-1", "--manifest", pf["manifest_path"], "--lock-token", pf["lock_token"]).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
