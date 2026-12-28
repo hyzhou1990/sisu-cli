@@ -39,7 +39,7 @@ import uuid
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -4586,11 +4586,16 @@ def _write_rocrate_and_bagit(
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".csv": "text/csv",
+        ".html": "text/html",
         ".json": "application/json",
         ".pdf": "application/pdf",
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+        ".svg": "image/svg+xml",
         ".tif": "image/tiff",
         ".tiff": "image/tiff",
         ".r": "text/plain",
@@ -7992,6 +7997,2337 @@ def _collect_deterministic_coverage_incomplete(
     return blocking_reasons, unparsed_attachment_notices, substantive_warnings
 
 
+def _sanitize_json_value(val: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Infinity) with None so strict JSON serialization never fails."""
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
+def _safe_inline_json(obj: Any) -> str:
+    """Serialize strictly valid RFC 8259 JSON safe for embedding inside <script type="application/json"> (XSS-proof)."""
+    raw = json.dumps(_sanitize_json_value(obj), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _extract_finding_page_refs(
+    finding: dict[str, Any],
+    manifest_files: list[dict[str, Any]],
+) -> list[tuple[str, int]]:
+    """Extract (pdf_rel_path, 1-based page_no) pairs referenced by a finding's location/evidence.
+    Ties each page reference to the nearest preceding manifest filename on word/token boundaries
+    (preventing cross-PDF Cartesian leakage, substring matches like s1.pdf inside figs1.pdf,
+    and false single-PDF fallback when a non-PDF file like table.docx is cited).
+    """
+    pdf_set: set[str] = set()
+    all_entries: list[tuple[str, bool, list[str]]] = []
+    for e in manifest_files:
+        rp = str(e.get("rel_path") or "")
+        if not rp:
+            continue
+        is_pdf = str(e.get("ext") or "").lower() == ".pdf"
+        if is_pdf:
+            pdf_set.add(rp)
+        names = [rp]
+        bn = Path(rp).name
+        if bn and bn != rp:
+            names.append(bn)
+        all_entries.append((rp, is_pdf, names))
+    if not pdf_set:
+        return []
+
+    # Build boundary-safe filename matcher (longest token first so figs1.pdf beats s1.pdf!)
+    token_to_meta: dict[str, tuple[str, bool]] = {}
+    for rp, is_pdf, names in all_entries:
+        for nm in names:
+            key = nm.lower()
+            if key not in token_to_meta:
+                token_to_meta[key] = (rp, is_pdf)
+    sorted_tokens = sorted(token_to_meta.keys(), key=len, reverse=True)
+    file_pat = (
+        re.compile(
+            r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(t) for t in sorted_tokens) + r")(?![A-Za-z0-9_])",
+            re.I,
+        )
+        if sorted_tokens
+        else None
+    )
+
+    loc_text = str(finding.get("location") or "")
+    ev_text = str(finding.get("evidence") or "")
+    combined = f"{loc_text}\n{ev_text}"
+
+    def _find_file_mentions(txt: str) -> list[tuple[int, int, str, bool]]:
+        if not file_pat or not txt:
+            return []
+        out_m: list[tuple[int, int, str, bool]] = []
+        for m in file_pat.finditer(txt):
+            meta = token_to_meta.get(m.group(1).lower())
+            if meta:
+                out_m.append((m.start(), m.end(), meta[0], meta[1]))
+        return out_m
+
+    def _parse_page_spans(txt: str) -> list[tuple[int, list[int]]]:
+        spans: list[tuple[int, list[int]]] = []
+        if not txt:
+            return spans
+        # Chinese multi-page forms: 第1页, 第1、3页, 第 1, 2 页, 第1-3页, 第1至3页
+        for m in re.finditer(r"第\s*([1-9]\d{0,3}(?:\s*[、,，\-–—至]\s*[1-9]\d{0,3})*)\s*页", txt):
+            ps: list[int] = []
+            for tok in re.split(r"\s*[、,，]\s*", m.group(1)):
+                rm = re.match(r"^([1-9]\d{0,3})\s*[\-–—至]\s*([1-9]\d{0,3})$", tok.strip())
+                if rm:
+                    a, b = int(rm.group(1)), int(rm.group(2))
+                    if a <= b and (b - a) <= 20:
+                        ps.extend(pn for pn in range(a, b + 1) if 1 <= pn <= 2000)
+                elif re.match(r"^[1-9]\d{0,3}$", tok.strip()):
+                    pn = int(tok.strip())
+                    if 1 <= pn <= 2000:
+                        ps.append(pn)
+            if ps:
+                spans.append((m.start(), ps))
+        # English forms: require explicit `page(s)` or dotted `p.` / `pp.` AND positive non-zero-leading integer
+        # (never matches protein names like `p53`/`p21`/`p16`/`p38` or p-values like `p.05`/`p 0.05`!)
+        for m in re.finditer(
+            r"(?<![A-Za-z0-9])(?:pages?\s+|pp?\.\s*)([1-9]\d{0,3}(?:\s*(?:,|and|&|[\-–—])\s*[1-9]\d{0,3})*)(?!\d|\.\d)",
+            txt,
+            re.I,
+        ):
+            ps = []
+            for tok in re.split(r"\s*(?:,|and|&)\s*", m.group(1), flags=re.I):
+                rm = re.match(r"^([1-9]\d{0,3})\s*[\-–—]\s*([1-9]\d{0,3})$", tok.strip())
+                if rm:
+                    a, b = int(rm.group(1)), int(rm.group(2))
+                    if a <= b and (b - a) <= 20:
+                        ps.extend(pn for pn in range(a, b + 1) if 1 <= pn <= 2000)
+                elif re.match(r"^[1-9]\d{0,3}$", tok.strip()):
+                    pn = int(tok.strip())
+                    if 1 <= pn <= 2000:
+                        ps.append(pn)
+            if ps:
+                spans.append((m.start(), ps))
+        spans.sort(key=lambda x: x[0])
+        return spans
+
+    all_mentions_combined = _find_file_mentions(combined)
+    unique_combined_files = list(dict.fromkeys((rp, is_pdf) for _, _, rp, is_pdf in all_mentions_combined))
+    only_pdf = next(iter(pdf_set)) if len(pdf_set) == 1 else ""
+
+    pairs: list[tuple[str, int]] = []
+    seen_pairs: set[tuple[str, int]] = set()
+
+    for txt in (loc_text, ev_text):
+        spans = _parse_page_spans(txt)
+        if not spans:
+            continue
+        mentions = _find_file_mentions(txt)
+        for pos, ps in spans:
+            bound: tuple[str, bool] | None = None
+            preceding = [m for m in mentions if m[0] <= pos]
+            if preceding:
+                _, _, rp, is_pdf = preceding[-1]
+                bound = (rp, is_pdf)
+            elif len(mentions) == 1:
+                _, _, rp, is_pdf = mentions[0]
+                bound = (rp, is_pdf)
+            elif len(unique_combined_files) == 1:
+                bound = unique_combined_files[0]
+            elif not all_mentions_combined and only_pdf:
+                bound = (only_pdf, True)
+            if bound is None or not bound[1]:
+                continue
+            for pno in ps:
+                pair = (bound[0], pno)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    pairs.append(pair)
+        if pairs:
+            break
+
+    return pairs
+
+
+def _encode_preview_image_data_uri(
+    img_source: Path | bytes,
+    *,
+    ext_hint: str = ".png",
+    max_dim: int = 1800,
+    jpeg_quality: int = 86,
+) -> tuple[str, int, int, int, list[str]]:
+    """Encode an image path or raw bytes into a compact offline data:image URI.
+    Returns (data_uri, width, height, byte_len, preview_notes).
+    Safely honors EXIF orientation, normalizes 16-bit/float microscopy/blot images (I;16, I, F)
+    so they never clip to solid white, and reports multi-frame TIFF previews.
+    """
+    import base64
+    import io as _io
+
+    max_raw_bytes = 25_000_000
+    if isinstance(img_source, (bytes, bytearray)):
+        if len(img_source) > max_raw_bytes:
+            return "", 0, 0, 0, []
+        raw_bytes = bytes(img_source)
+        ext = ext_hint.lower()
+    else:
+        src_p = Path(img_source)
+        try:
+            if src_p.stat().st_size > max_raw_bytes:
+                return "", 0, 0, 0, []
+        except OSError:
+            return "", 0, 0, 0, []
+        raw_bytes = src_p.read_bytes()
+        ext = src_p.suffix.lower()
+
+    try:
+        from PIL import Image as _PILImage, ImageOps as _PILImageOps
+    except ImportError:
+        # Raw fallback ONLY when Pillow is genuinely absent (never bypass Pillow decompression-bomb rejection!)
+        mime_by_ext = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }
+        mime = mime_by_ext.get(ext)
+        if not mime or len(raw_bytes) > 6_000_000:
+            return "", 0, 0, 0, []
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:{mime};base64,{b64}", 0, 0, len(raw_bytes), []
+
+    try:
+        with _PILImage.open(_io.BytesIO(raw_bytes)) as im_raw:
+            preview_notes: list[str] = []
+            n_frames = int(getattr(im_raw, "n_frames", 1) or 1)
+            if n_frames > 1:
+                preview_notes.append(f"多帧图像（共 {n_frames} 帧），当前预览第 1 帧")
+            im_raw.load()
+            try:
+                im = _PILImageOps.exif_transpose(im_raw)
+            except Exception:
+                im = im_raw
+            # Scale 16-bit / 32-bit int / float microscopy & Western blot originals cleanly instead of clipping >255 to solid white!
+            if im.mode.startswith("I") or im.mode == "F":
+                f_im = im.convert("F")
+                lo, hi = f_im.getextrema()
+                scale = (255.0 / (hi - lo)) if hi > lo else 0.0
+                offset = -lo * scale
+                im = f_im.point(lambda v: v * scale + offset).convert("L")
+                preview_notes.append("高动态范围/16-bit 图像已做线性对比度拉伸预览")
+            w, h = im.size
+            if max(w, h) > max_dim:
+                im = im.copy()
+                im.thumbnail((max_dim, max_dim), _PILImage.Resampling.LANCZOS)
+                w, h = im.size
+            # Flatten alpha to crisp white background and encode JPEG for compact high-clarity preview
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = _PILImage.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            elif im.mode != "RGB":
+                rgb = im.convert("RGB")
+            else:
+                rgb = im
+            buf = _io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            out_bytes = buf.getvalue()
+            b64 = base64.b64encode(out_bytes).decode("ascii")
+            return f"data:image/jpeg;base64,{b64}", int(w), int(h), len(out_bytes), preview_notes
+    except Exception:
+        return "", 0, 0, 0, []
+
+
+def _collect_visual_gallery(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    findings: list[dict[str, Any]],
+    extracted_docs: list[dict[str, Any]],
+    *,
+    max_items: int = 48,
+    max_total_bytes: int = 18_000_000,
+) -> tuple[list[dict[str, Any]], dict[str, list[str]], list[str]]:
+    """Assemble priority-ordered offline visual gallery items (evidence crops, rendered figure pages,
+    finding-cited PDF pages rendered read-only from readonly_mirror, and standalone source images)
+    plus bidirectional finding <-> gallery_id linkage.
+    """
+    manifest_files = list(manifest.get("files") or [])
+    run_dir_res = run_dir.resolve()
+    mirror_dir_raw = str(manifest.get("readonly_mirror_dir") or "")
+    mirror_dir = Path(mirror_dir_raw).resolve() if mirror_dir_raw and Path(mirror_dir_raw).is_dir() else None
+
+    def _contained_regular_file(cand_path: Path, allowed_root: Path) -> Path | None:
+        if not cand_path or cand_path.is_symlink():
+            return None
+        try:
+            res = cand_path.resolve()
+            if not res.is_relative_to(allowed_root):
+                return None
+            cur = allowed_root
+            for part in res.relative_to(allowed_root).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    return None
+            return res if res.is_file() else None
+        except Exception:
+            return None
+
+    # Build quick page-text index from extracted_text.json: (rel_path, page_no) -> page_text
+    page_text_map: dict[tuple[str, int], str] = {}
+    for doc_rec in extracted_docs:
+        if isinstance(doc_rec, dict) and doc_rec.get("type") == "pdf":
+            f_rel = str(doc_rec.get("file") or "")
+            for pg in doc_rec.get("pages") or []:
+                if not isinstance(pg, dict):
+                    continue
+                try:
+                    pno = int(pg.get("page") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if f_rel and pno > 0:
+                    page_text_map[(f_rel, pno)] = str(pg.get("text") or "")
+
+    # Pre-index finding page refs and IMG-xx refs
+    finding_page_map: dict[tuple[str, int], list[str]] = defaultdict(list)
+    finding_file_map: dict[str, list[str]] = defaultdict(list)
+    finding_img_id_map: dict[str, list[str]] = defaultdict(list)
+    for f in findings:
+        fid = str(f.get("id") or "")
+        if not fid:
+            continue
+        blob = f"{f.get('location', '')}\n{f.get('evidence', '')}\n{f.get('description', '')}"
+        for pf, pno in _extract_finding_page_refs(f, manifest_files):
+            if fid not in finding_page_map[(pf, pno)]:
+                finding_page_map[(pf, pno)].append(fid)
+        for im_id in re.findall(r"(?<![A-Za-z0-9])IMG-\d+(?!\d)", blob):
+            if fid not in finding_img_id_map[im_id]:
+                finding_img_id_map[im_id].append(fid)
+        for e in manifest_files:
+            rp = str(e.get("rel_path") or "")
+            if rp and (rp.lower() in blob.lower() or Path(rp).name.lower() in blob.lower()):
+                if fid not in finding_file_map[rp]:
+                    finding_file_map[rp].append(fid)
+
+    def _safe_excerpt(txt: str, limit: int = 220) -> str:
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        joined = " ｜ ".join(lines[:4])
+        return joined[:limit] + ("…" if len(joined) > limit else "")
+
+    raw_candidates: list[dict[str, Any]] = []
+    seen_pdf_pages: set[tuple[str, int]] = set()
+    seen_files: set[str] = set()
+
+    # Priority 1: IMG-xx image-screening evidence crops (strictly contained under run_dir!)
+    isc_path = run_dir / "image_screening.json"
+    if isc_path.is_file() and not isc_path.is_symlink():
+        try:
+            isc = json.loads(isc_path.read_text(encoding="utf-8"))
+            for c in isc.get("candidates") or []:
+                if not isinstance(c, dict):
+                    continue
+                ev_raw = str(c.get("evidence_image") or "")
+                ev_p = _contained_regular_file(Path(ev_raw), run_dir_res) if ev_raw else None
+                if ev_p is None:
+                    continue
+                cid = str(c.get("id") or "IMG")
+                src_a = str(c.get("source_a") or "")
+                src_b = str(c.get("source_b") or "")
+                linked = list(finding_img_id_map.get(cid, []))
+                raw_candidates.append(
+                    {
+                        "priority": 0 if linked else 2,
+                        "kind": "evidence_crop",
+                        "kind_label": "图像复用证据",
+                        "title": f"{cid} · 疑似局部相似区域对比",
+                        "subtitle": f"{src_a} ↔ {src_b}（{c.get('orientation', 'same')}，相关性 {c.get('similarity', '')}）",
+                        "file": src_a or ev_p.name,
+                        "page": 0,
+                        "source_rel_path": f"evidence/{ev_p.name}",
+                        "img_path": ev_p,
+                        "linked_finding_ids": linked,
+                        "caption_excerpt": f"仅作疑似线索，需对照未裁剪原始胶片/原图核实（{c.get('orientation', '')}）",
+                        "full_page_text": f"候选编号：{cid}\n来源 A：{src_a}\n来源 B：{src_b}\n方向：{c.get('orientation', '')}\n高通残差相关性：{c.get('similarity', '')}",
+                        "printed_p_values": [],
+                        "vector_dot_count_advisory": 0,
+                    }
+                )
+        except Exception:
+            pass
+
+    # Priority 2: Rendered figure pages from figures_index.json (strictly contained under run_dir!)
+    fig_idx_path = run_dir / "figures_index.json"
+    if fig_idx_path.is_file() and not fig_idx_path.is_symlink():
+        try:
+            fidx = json.loads(fig_idx_path.read_text(encoding="utf-8"))
+            page_meta_map: dict[tuple[str, int], dict[str, Any]] = {}
+            for pf_obj in fidx.get("pdf_figures") or []:
+                if not isinstance(pf_obj, dict):
+                    continue
+                f_rel = str(pf_obj.get("file") or "")
+                for pg_obj in pf_obj.get("figure_pages") or []:
+                    if not isinstance(pg_obj, dict):
+                        continue
+                    try:
+                        pno = int(pg_obj.get("page") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if f_rel and pno > 0:
+                        page_meta_map[(f_rel, pno)] = pg_obj
+            for batch in fidx.get("batches") or []:
+                if not isinstance(batch, dict):
+                    continue
+                for it in batch.get("items") or []:
+                    if not isinstance(it, dict):
+                        continue
+                    f_rel = str(it.get("file") or "")
+                    try:
+                        pno = int(it.get("page") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    png_raw = str(it.get("png") or "")
+                    png_p = _contained_regular_file(Path(png_raw), run_dir_res) if png_raw else None
+                    if not f_rel or pno <= 0 or png_p is None:
+                        continue
+                    if (f_rel, pno) in seen_pdf_pages:
+                        continue
+                    seen_pdf_pages.add((f_rel, pno))
+                    pg_meta = page_meta_map.get((f_rel, pno)) or {}
+                    ptxt = page_text_map.get((f_rel, pno), "")
+                    linked = list(finding_page_map.get((f_rel, pno), []))
+                    figs_m = [str(x) for x in (pg_meta.get("figures_mentioned") or [])[:4]]
+                    sub = f"关联图号：{', '.join(figs_m)}" if figs_m else ("Western Blot 原始胶片页" if it.get("kind") == "wb" else "PDF 渲染图页")
+                    raw_candidates.append(
+                        {
+                            "priority": 1 if linked else 2,
+                            "kind": "figure_page",
+                            "kind_label": "WB 原始页" if it.get("kind") == "wb" else "图件渲染页",
+                            "title": f"{Path(f_rel).name} · 第 {pno} 页",
+                            "subtitle": sub,
+                            "file": f_rel,
+                            "page": pno,
+                            "source_rel_path": f"figure_renders/{png_p.name}",
+                            "img_path": png_p,
+                            "linked_finding_ids": linked,
+                            "caption_excerpt": _safe_excerpt(ptxt) if ptxt else sub,
+                            "full_page_text": ptxt[:8000],
+                            "printed_p_values": list(pg_meta.get("printed_p_values") or [])[:12],
+                            "vector_dot_count_advisory": int(pg_meta.get("vector_dot_count_advisory") or 0),
+                        }
+                    )
+        except Exception:
+            pass
+
+    # Priority 3: Finding-cited PDF pages (or page 1 overview of short <=10-page PDFs) rendered read-only from readonly_mirror
+    extra_pages_needed: list[tuple[str, int, str]] = []
+    for (f_rel, pno), fids in sorted(finding_page_map.items()):
+        if (f_rel, pno) not in seen_pdf_pages:
+            extra_pages_needed.append((f_rel, pno, "cited_page"))
+    for doc_rec in extracted_docs:
+        if isinstance(doc_rec, dict) and doc_rec.get("type") == "pdf" and int(doc_rec.get("page_count") or 0) <= 10:
+            f_rel = str(doc_rec.get("file") or "")
+            if f_rel and (f_rel, 1) not in seen_pdf_pages and not any(x[0] == f_rel and x[1] == 1 for x in extra_pages_needed):
+                extra_pages_needed.append((f_rel, 1, "cited_page"))
+
+    omitted_extra_pages = 0
+    if extra_pages_needed and mirror_dir is not None:
+        try:
+            import fitz as _fitz
+
+            if len(extra_pages_needed) > 20:
+                omitted_extra_pages = len(extra_pages_needed) - 20
+            by_pdf: dict[str, list[tuple[int, str]]] = defaultdict(list)
+            for f_rel, pno, kind_tag in extra_pages_needed[:20]:
+                by_pdf[f_rel].append((pno, kind_tag))
+            for f_rel, p_list in by_pdf.items():
+                src_pdf = _contained_regular_file(mirror_dir / f_rel, mirror_dir)
+                if src_pdf is None:
+                    omitted_extra_pages += len(p_list)
+                    continue
+                try:
+                    with _fitz.open(src_pdf) as pdoc:
+                        for pno, kind_tag in sorted(p_list):
+                            if not (1 <= pno <= len(pdoc)) or (f_rel, pno) in seen_pdf_pages:
+                                continue
+                            seen_pdf_pages.add((f_rel, pno))
+                            try:
+                                page_obj = pdoc[pno - 1]
+                                # Clamp render scale to max 1800px edge so oversized poster PDFs cannot allocate GBs!
+                                rect = page_obj.rect
+                                max_pt = max(float(rect.width), float(rect.height), 1.0)
+                                scale = min(130.0 / 72.0, 1800.0 / max_pt)
+                                pix = page_obj.get_pixmap(matrix=_fitz.Matrix(scale, scale))
+                                png_bytes = pix.tobytes("png")
+                                ptxt = page_text_map.get((f_rel, pno), "") or (page_obj.get_text("text") or "")
+                                linked = list(finding_page_map.get((f_rel, pno), []))
+                                raw_candidates.append(
+                                    {
+                                        "priority": 1 if linked else 3,
+                                        "kind": kind_tag,
+                                        "kind_label": "引证原文页" if linked else "文稿首页预览",
+                                        "title": f"{Path(f_rel).name} · 第 {pno} 页",
+                                        "subtitle": "关联审查发现的原文页面" if linked else "文稿主干首页渲染",
+                                        "file": f_rel,
+                                        "page": pno,
+                                        "source_rel_path": f_rel,
+                                        "img_bytes": png_bytes,
+                                        "linked_finding_ids": linked,
+                                        "caption_excerpt": _safe_excerpt(ptxt) if ptxt else f"第 {pno} 页",
+                                        "full_page_text": ptxt[:8000],
+                                        "printed_p_values": [],
+                                        "vector_dot_count_advisory": 0,
+                                    }
+                                )
+                            except Exception:
+                                omitted_extra_pages += 1
+                except Exception:
+                    omitted_extra_pages += len(p_list)
+        except ImportError:
+            omitted_extra_pages += len(extra_pages_needed)
+
+    # Priority 4: Standalone source image files from readonly_mirror
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+    if mirror_dir is not None:
+        for e in manifest_files:
+            rp = str(e.get("rel_path") or "")
+            ext = str(e.get("ext") or "").lower()
+            if not rp or ext not in img_exts or rp in seen_files:
+                continue
+            src_img = mirror_dir / rp
+            if src_img.is_symlink() or not src_img.is_file():
+                continue
+            try:
+                if not src_img.resolve().is_relative_to(mirror_dir):
+                    continue
+            except Exception:
+                continue
+            seen_files.add(rp)
+            linked = list(finding_file_map.get(rp, []))
+            raw_candidates.append(
+                {
+                    "priority": 1 if linked else 4,
+                    "kind": "source_image",
+                    "kind_label": "原始图片",
+                    "title": Path(rp).name,
+                    "subtitle": rp,
+                    "file": rp,
+                    "page": 0,
+                    "source_rel_path": rp,
+                    "img_path": src_img,
+                    "linked_finding_ids": linked,
+                    "caption_excerpt": f"独立图像文件（{e.get('category', 'figure')}，{int(e.get('size_bytes') or 0):,} B）",
+                    "full_page_text": f"文件：{rp}\n分类：{e.get('category', 'figure')}\nSHA-256：{str(e.get('sha256') or '')[:16]}…",
+                    "printed_p_values": [],
+                    "vector_dot_count_advisory": 0,
+                }
+            )
+
+    # Sort cleanly: evidence crops first, then by file & natural page order while respecting byte cap
+    # Encode priority items first so finding-linked pages & evidence crops are never evicted by cap!
+    raw_candidates.sort(key=lambda x: (x["priority"], x["file"], x["page"], x["title"]))
+    gallery_items: list[dict[str, Any]] = []
+    gallery_notes: list[str] = []
+    total_bytes = 0
+    omitted_count = omitted_extra_pages
+
+    for idx_c, cand in enumerate(raw_candidates):
+        if len(gallery_items) >= max_items:
+            omitted_count += 1
+            continue
+        data_uri = ""
+        w = h = b_len = 0
+        p_notes: list[str] = []
+        if "img_bytes" in cand:
+            data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(cand["img_bytes"], ext_hint=".png")
+        elif "img_path" in cand:
+            try:
+                data_uri, w, h, b_len, p_notes = _encode_preview_image_data_uri(cand["img_path"])
+            except Exception:
+                data_uri = ""
+        if not data_uri:
+            omitted_count += 1
+        elif (total_bytes + b_len) > max_total_bytes:
+            data_uri = ""
+            omitted_count += 1
+        else:
+            total_bytes += b_len
+
+        note_suffix = (" ｜ " + "；".join(p_notes)) if p_notes else ""
+        gid = f"fig-{len(gallery_items) + 1}"
+        gallery_items.append(
+            {
+                "id": gid,
+                "kind": cand["kind"],
+                "kind_label": cand["kind_label"],
+                "title": cand["title"],
+                "subtitle": cand["subtitle"] + note_suffix,
+                "file": cand["file"],
+                "page": cand["page"],
+                "source_rel_path": cand["source_rel_path"],
+                "data_uri": data_uri,
+                "width": w,
+                "height": h,
+                "linked_finding_ids": cand["linked_finding_ids"],
+                "caption_excerpt": cand["caption_excerpt"] + note_suffix,
+                "full_page_text": cand["full_page_text"],
+                "printed_p_values": cand["printed_p_values"],
+                "vector_dot_count_advisory": cand["vector_dot_count_advisory"],
+            }
+        )
+
+    # Re-sort gallery display order nicely: evidence crops -> documents in natural page order -> standalone images
+    kind_order = {"evidence_crop": 0, "cited_page": 1, "figure_page": 1, "source_image": 2}
+    gallery_items.sort(key=lambda g: (kind_order.get(g["kind"], 9), g["file"], g["page"], g["title"]))
+
+    # Build finding_id -> [gallery_id] mapping
+    finding_to_gallery: dict[str, list[str]] = defaultdict(list)
+    for g in gallery_items:
+        for fid in g.get("linked_finding_ids") or []:
+            if g["id"] not in finding_to_gallery[fid]:
+                finding_to_gallery[fid].append(g["id"])
+
+    if omitted_count > 0:
+        gallery_notes.append(f"为控制单文件体积或受限于单图编码上限，其余 {omitted_count} 张图件未内嵌预览，原始文件与渲染图保留在原稿包及 runs/{manifest.get('run_id', '')}/ 中。")
+
+    return gallery_items, dict(finding_to_gallery), gallery_notes
+
+
+def _normalize_or_build_document_backbone(
+    payload: dict[str, Any],
+    manifest: dict[str, Any],
+    findings: list[dict[str, Any]],
+    passed_controls: list[str],
+    extracted_docs: list[dict[str, Any]],
+    gallery_items: list[dict[str, Any]],
+    finding_to_gallery: dict[str, list[str]],
+) -> dict[str, Any]:
+    """Normalize LLM-provided `document_backbone` or deterministically synthesize a high-signal
+    document & audit backbone from extracted_text.json, manifest, findings, and passed_controls.
+    """
+    gallery_by_file_page: dict[tuple[str, int], str] = {}
+    gallery_by_page_only: dict[int, list[str]] = defaultdict(list)
+    for g in gallery_items:
+        try:
+            g_page = int(g.get("page") or 0)
+        except (TypeError, ValueError):
+            g_page = 0
+        if g_page > 0:
+            gallery_by_file_page[(str(g.get("file") or ""), g_page)] = g["id"]
+            gallery_by_page_only[g_page].append(g["id"])
+
+    finding_by_id = {str(f.get("id") or ""): f for f in findings if isinstance(f, dict) and f.get("id")}
+    status_rank = {"ok": 0, "neutral": 0, "warn": 1, "issue": 2}
+
+    def _status_from_fids(fids: list[str], default_ok: str = "neutral") -> str:
+        worst = default_ok
+        for fid in fids:
+            f = finding_by_id.get(fid)
+            if not f:
+                continue
+            v = str(f.get("verdict") or "")
+            sev = str(f.get("severity") or "")
+            if v in ("确认错误", "确认不一致") or sev == "高":
+                return "issue"
+            worst = "warn"
+        return worst
+
+    def _worse_status(a: str, b: str) -> str:
+        return a if status_rank.get(a, 0) >= status_rank.get(b, 0) else b
+
+    def _as_list(val: Any) -> list[Any]:
+        return val if isinstance(val, list) else []
+
+    def _gids_from_refs(page_ref: str, fids: list[str]) -> list[str]:
+        out_g: list[str] = []
+        # Finding-linked figures FIRST so they are never crowded out by generic page numbers across PDFs
+        for fid in fids:
+            for gid in finding_to_gallery.get(fid, []):
+                if gid not in out_g:
+                    out_g.append(gid)
+        pref_s = str(page_ref or "")
+        # Match file-specific gallery page first when page_ref names a file, else fallback to page_only
+        matched_files = [
+            f_k
+            for (f_k, _p) in gallery_by_file_page
+            if f_k and (f_k.lower() in pref_s.lower() or Path(f_k).name.lower() in pref_s.lower())
+        ]
+        for m in re.finditer(
+            r"(?:第\s*([1-9]\d{0,3})\s*页|(?<![A-Za-z0-9])(?:pages?\s+|pp?\.\s*)([1-9]\d{0,3})(?!\d|\.\d))",
+            pref_s,
+            re.I,
+        ):
+            pno = int(m.group(1) or m.group(2))
+            if matched_files:
+                for mf in matched_files:
+                    gid = gallery_by_file_page.get((mf, pno))
+                    if gid and gid not in out_g:
+                        out_g.append(gid)
+            else:
+                for gid in gallery_by_page_only.get(pno, []):
+                    if gid not in out_g:
+                        out_g.append(gid)
+        return out_g[:4]
+
+    raw_bb = payload.get("document_backbone")
+    if isinstance(raw_bb, dict) and (raw_bb.get("core_thesis") or raw_bb.get("key_architecture") or raw_bb.get("sections")):
+        arch_out: list[dict[str, Any]] = []
+        for item in _as_list(raw_bb.get("key_architecture"))[:12]:
+            if not isinstance(item, dict):
+                continue
+            fids = [str(x) for x in _as_list(item.get("linked_finding_ids")) if str(x) in finding_by_id]
+            pref = str(item.get("page_ref") or "")
+            raw_st = str(item.get("status") or "").lower()
+            derived_st = _status_from_fids(fids, default_ok="ok" if raw_st == "ok" else "neutral")
+            st = _worse_status(raw_st, derived_st) if raw_st in ("ok", "warn", "issue") else derived_st
+            arch_out.append(
+                {
+                    "label": _clean_prose_md(str(item.get("label") or ""))[:60],
+                    "value": _verbatim_text(str(item.get("value") or ""))[:260],
+                    "status": st,
+                    "page_ref": pref[:40],
+                    "linked_finding_ids": fids,
+                    "gallery_ids": _gids_from_refs(pref, fids),
+                }
+            )
+        chains_out: list[dict[str, Any]] = []
+        for ch in _as_list(raw_bb.get("key_chains"))[:8]:
+            if not isinstance(ch, dict):
+                continue
+            fids = [str(x) for x in _as_list(ch.get("linked_finding_ids")) if str(x) in finding_by_id]
+            steps = [_verbatim_text(str(s))[:120] for s in _as_list(ch.get("steps")) if str(s).strip()][:8]
+            if not steps:
+                continue
+            chains_out.append(
+                {
+                    "title": _clean_prose_md(str(ch.get("title") or "核心证据链"))[:80],
+                    "steps": steps,
+                    "verdict_note": _clean_prose_md(str(ch.get("verdict_note") or ""))[:220],
+                    "status": _status_from_fids(fids, default_ok="ok" if not fids else "neutral"),
+                    "linked_finding_ids": fids,
+                    "gallery_ids": _gids_from_refs("", fids),
+                }
+            )
+        secs_out: list[dict[str, Any]] = []
+        for sec in _as_list(raw_bb.get("sections"))[:16]:
+            if not isinstance(sec, dict):
+                continue
+            fids = [str(x) for x in _as_list(sec.get("linked_finding_ids")) if str(x) in finding_by_id]
+            ps = _clean_prose_md(str(sec.get("page_or_section") or ""))[:60]
+            secs_out.append(
+                {
+                    "page_or_section": ps,
+                    "summary": _clean_prose_md(str(sec.get("summary") or ""))[:260],
+                    "status": _status_from_fids(fids, default_ok="neutral"),
+                    "linked_finding_ids": fids,
+                    "gallery_ids": _gids_from_refs(ps, fids),
+                }
+            )
+        return {
+            "source": "verifier",
+            "core_thesis": _clean_prose_md(str(raw_bb.get("core_thesis") or ""))[:360],
+            "key_architecture": arch_out,
+            "key_chains": chains_out,
+            "sections": secs_out,
+        }
+
+    # Deterministic fallback synthesis from extracted_text.json + manifest + findings + passed_controls
+    core_thesis = ""
+    arch_cards: list[dict[str, Any]] = []
+    chains: list[dict[str, Any]] = []
+    sections: list[dict[str, Any]] = []
+
+    manifest_files = list(manifest.get("files") or [])
+    # Map (file, page) -> finding IDs for linking
+    fp_fids: dict[tuple[str, int], list[str]] = defaultdict(list)
+    for f in findings:
+        fid = str(f.get("id") or "")
+        for pf, pno in _extract_finding_page_refs(f, manifest_files):
+            if fid and fid not in fp_fids[(pf, pno)]:
+                fp_fids[(pf, pno)].append(fid)
+
+    # 1. Extract core_thesis, labeled architecture cards (`标签：内容`), and per-page spine from PDF/DOCX text
+    seen_labels: set[str] = set()
+    doc_recs = [d for d in extracted_docs if isinstance(d, dict) and d.get("type") in ("pdf", "docx")][:4]
+    skip_exact_labels = {"注", "备注", "说明", "来源", "参考文献", "references", "致谢", "http", "https", "doi", "url", "ftp"}
+    for doc_rec in doc_recs:
+        dtype = doc_rec.get("type")
+        f_rel = str(doc_rec.get("file") or "")
+        if dtype == "pdf":
+            for pg in (doc_rec.get("pages") or [])[:12]:
+                pno = int(pg.get("page") or 0)
+                ptxt = str(pg.get("text") or "")
+                lines = [ln.strip() for ln in ptxt.splitlines() if ln.strip()]
+                # Filter footer/header page-number boilerplate lines
+                clean_lines = [
+                    ln
+                    for ln in lines
+                    if not re.match(r"^(?:第\s*\d+\s*/\s*\d+\s*页|page\s*\d+\s*(?:of|/)\s*\d+)$", ln, re.I)
+                    and not re.search(r"[｜|]\s*第\s*\d+\s*/\s*\d+\s*页\s*$", ln)
+                ]
+                # Rejoin wrapped PDF lines so sentences/labeled clauses aren't clipped mid-word across line wraps
+                merged_lines: list[str] = []
+                for ln in clean_lines:
+                    starts_new = bool(
+                        re.match(r"^([^\s：:]{2,18}[：:]|[①②③④⑤⑥⑦⑧⑨⑩•·▪\-]|\d+[\.、\)])", ln)
+                    )
+                    if (
+                        merged_lines
+                        and not starts_new
+                        and not re.search(r"[。！？.!?；;]$", merged_lines[-1])
+                        and len(merged_lines[-1]) < 180
+                        and len(ln) < 120
+                    ):
+                        sep = "" if (re.search(r"[\u4e00-\u9fff）)】]$", merged_lines[-1]) and re.match(r"^[\u4e00-\u9fff（(【]", ln)) else " "
+                        merged_lines[-1] = merged_lines[-1] + sep + ln
+                    else:
+                        merged_lines.append(ln)
+
+                if not core_thesis and pno == 1 and merged_lines:
+                    # Prefer explicit thesis lines ("核心方案：...", "Abstract...", "目的：...") or top 2 substantive lines
+                    thesis_hits = [
+                        ln
+                        for ln in merged_lines[:10]
+                        if any(k in ln for k in ("核心方案", "核心结论", "研究目的", "Abstract", "Summary", "推荐以", "本研究"))
+                    ]
+                    core_thesis = " ".join(thesis_hits[:2] if thesis_hits else merged_lines[:3])[:320]
+
+                # Extract labeled key architecture cards from `Label：Value` patterns (e.g., 核心方案：..., 统一结构域窗口：..., 数据来源：...)
+                for ln in merged_lines[:24]:
+                    m_kv = re.match(r"^([^\s：:]{2,18})[：:]\s*(.{8,220})$", ln)
+                    if not m_kv:
+                        continue
+                    lbl = m_kv.group(1).strip("•·-—①②③④⑤ ")
+                    val = m_kv.group(2).strip()
+                    if not lbl or lbl in seen_labels or len(lbl) < 2 or re.match(r"^第?\d+", lbl):
+                        continue
+                    if lbl.lower() in skip_exact_labels or val.startswith("//"):
+                        continue
+                    if re.match(r"^\d+(?:\.\d+)?\s*(?:Å|nM|μM|uM|%|kDa|mg|μg|mL)\b", val):
+                        continue
+                    seen_labels.add(lbl)
+                    # Link findings whose location/original_value mentions this label (>=3 chars) or page+token
+                    l_fids = [
+                        str(f.get("id") or "")
+                        for f in findings
+                        if f.get("id")
+                        and (
+                            (len(lbl) >= 3 and lbl in f"{f.get('location', '')}{f.get('original_value', '')}{f.get('description', '')}")
+                            or (
+                                str(f.get("id") or "") in fp_fids.get((f_rel, pno), [])
+                                and any(tok in f"{f.get('original_value', '')}{f.get('description', '')}" for tok in re.findall(r"[A-Za-z0-9_]{3,}|[\u4e00-\u9fff]{3,}", val)[:6])
+                            )
+                        )
+                    ]
+                    if len(arch_cards) < 8:
+                        gids = [gallery_by_file_page[(f_rel, pno)]] if (f_rel, pno) in gallery_by_file_page else []
+                        arch_cards.append(
+                            {
+                                "label": lbl,
+                                "value": val[:220],
+                                "status": _status_from_fids(l_fids, default_ok="neutral"),
+                                "page_ref": f"第 {pno} 页",
+                                "linked_finding_ids": l_fids[:4],
+                                "gallery_ids": gids,
+                            }
+                        )
+
+                # Build per-page spine card
+                sec_fids = list(fp_fids.get((f_rel, pno), []))
+                sec_gid = [gallery_by_file_page[(f_rel, pno)]] if (f_rel, pno) in gallery_by_file_page else []
+                sec_summary = " ｜ ".join(clean_lines[:4])[:220] if clean_lines else "（纯图像/图件页，点击右侧查看渲染大图）"
+                sections.append(
+                    {
+                        "page_or_section": f"{Path(f_rel).name} · 第 {pno} 页",
+                        "summary": sec_summary,
+                        "status": _status_from_fids(sec_fids, default_ok="neutral"),
+                        "linked_finding_ids": sec_fids,
+                        "gallery_ids": sec_gid,
+                    }
+                )
+        elif dtype == "docx":
+            ptxt = str(doc_rec.get("paragraphs_text") or "")
+            lines = [ln.strip() for ln in ptxt.splitlines() if ln.strip()]
+            if not core_thesis and lines:
+                core_thesis = " ".join(lines[:3])[:320]
+            doc_fids = [
+                str(f.get("id") or "")
+                for f in findings
+                if f.get("id")
+                and (f_rel.lower() in str(f.get("location", "")).lower() or Path(f_rel).name.lower() in str(f.get("location", "")).lower())
+            ]
+            sections.append(
+                {
+                    "page_or_section": Path(f_rel).name,
+                    "summary": " ｜ ".join(lines[:3])[:220] if lines else "Word 文档",
+                    "status": _status_from_fids(doc_fids, default_ok="neutral"),
+                    "linked_finding_ids": doc_fids,
+                    "gallery_ids": [],
+                }
+            )
+
+    if not core_thesis:
+        cats = Counter(str(e.get("category") or "other") for e in manifest_files)
+        cat_desc = "、".join(f"{k}({v})" for k, v in cats.most_common(5))
+        core_thesis = f"本次审查共盘点 {len(manifest_files)} 份本地材料（{cat_desc}），围绕核心数值一致性、图件证据与合规边界完成独立固化核查。"
+
+    # If few architecture cards extracted (e.g. Excel-only package), summarize asset groups as backbone cards
+    if len(arch_cards) < 3:
+        by_cat: dict[str, list[str]] = defaultdict(list)
+        for e in manifest_files:
+            by_cat[str(e.get("category") or "other")].append(str(e.get("rel_path") or ""))
+        cat_zh = {
+            "manuscript": "主文稿",
+            "source_data": "Source Data 汇总表",
+            "raw_data": "原始仪器/实验导出",
+            "processed_data": "过程整理表格",
+            "western_blot_raw": "未裁剪 Western Blot",
+            "figure": "论文图件",
+            "code": "分析脚本与代码",
+            "supplement": "补充材料",
+        }
+        for ck, flist in list(by_cat.items())[:6]:
+            c_fids = [
+                str(f.get("id") or "")
+                for f in findings
+                if f.get("id") and any(Path(fp).name.lower() in str(f.get("location", "")).lower() for fp in flist)
+            ]
+            arch_cards.append(
+                {
+                    "label": cat_zh.get(ck, ck),
+                    "value": f"共 {len(flist)} 份：" + "、".join(Path(x).name for x in flist[:3]) + (" 等" if len(flist) > 3 else ""),
+                    "status": _status_from_fids(c_fids, default_ok="neutral"),
+                    "page_ref": "",
+                    "linked_finding_ids": c_fids[:4],
+                    "gallery_ids": _gids_from_refs("", c_fids),
+                }
+            )
+
+    # 2. Build key audit/evidence chains from findings + passed_controls so user sees WHAT WAS CHECKED & WHAT BROKE
+    for f in findings[:4]:
+        fid = str(f.get("id") or "")
+        cat = str(f.get("category") or "核心核查项")
+        orig = _verbatim_text(str(f.get("original_value") or ""))[:90]
+        desc = _clean_prose_md(str(f.get("description") or ""))[:110]
+        verdict = str(f.get("verdict") or "待复核")
+        chains.append(
+            {
+                "title": f"{fid} · {cat}",
+                "steps": [
+                    f"原文标注：{orig}" if orig else f"定位：{str(f.get('location', ''))[:60]}",
+                    f"独立复核：{desc}",
+                    f"判定：{verdict}（{f.get('severity') or '中'}危）",
+                ],
+                "verdict_note": _clean_prose_md(str(f.get("suggestion") or ""))[:180],
+                "status": _status_from_fids([fid], default_ok="warn"),
+                "linked_finding_ids": [fid] if fid else [],
+                "gallery_ids": finding_to_gallery.get(fid, [])[:3] if fid else [],
+            }
+        )
+    if passed_controls:
+        chains.append(
+            {
+                "title": f"已核实一致的正向对照链（共 {len(passed_controls)} 项）",
+                "steps": [_clean_prose_md(str(p))[:95] for p in passed_controls[:4]],
+                "verdict_note": "以上对照项已在核查中完成复核，未发现明确内部冲突。",
+                "status": "ok",
+                "linked_finding_ids": [],
+                "gallery_ids": [],
+            }
+        )
+
+    return {
+        "source": "deterministic",
+        "core_thesis": core_thesis,
+        "key_architecture": arch_cards[:10],
+        "key_chains": chains[:6],
+        "sections": sections[:16],
+    }
+
+
+def _build_visual_html_report(
+    out_path: Path,
+    *,
+    title: str,
+    decision_code: str,
+    decision_banner: str,
+    summary_text: str,
+    run_id: str,
+    release_tag: str,
+    generated_at_utc: str,
+    is_partial: bool,
+    manifest: dict[str, Any],
+    bundle: dict[str, Any],
+    backbone: dict[str, Any],
+    gallery_items: list[dict[str, Any]],
+    finding_to_gallery: dict[str, list[str]],
+    gallery_notes: list[str],
+) -> None:
+    """Write a self-contained, offline-first, CSP-hardened, XSS-safe interactive HTML visual report:
+    - One-screen Core Document & Audit Backbone (thesis, architecture cards, evidence chains, page spine)
+    - Interactive Figure & Evidence Gallery with filter chips and click-to-zoom Lightbox (pan/zoom/keys/sidebar)
+    - Bidirectional Finding <-> Figure Page cross-linking
+    """
+    import base64 as _b64
+    import html as _html
+
+    # Keep client payload strictly portable (NO raw host absolute paths!)
+    report_data = {
+        "title": title,
+        "decision": decision_code,
+        "decision_banner": decision_banner,
+        "summary_text": summary_text,
+        "run_id": run_id,
+        "release_tag": release_tag,
+        "generated_at": generated_at_utc,
+        "partial": is_partial,
+        "counts": bundle.get("counts") or {},
+        "integrity": {
+            "ok": bool((bundle.get("integrity") or {}).get("ok")),
+            "checked_files": int((bundle.get("integrity") or {}).get("checked_files") or 0),
+            "guard_blocked_writes": int(bundle.get("guard_blocked_writes") or 0),
+        },
+        "coverage_disclosure": bundle.get("coverage_disclosure") or {},
+        "backbone": backbone,
+        "gallery": gallery_items,
+        "gallery_notes": gallery_notes,
+        "finding_to_gallery": finding_to_gallery,
+        "findings": bundle.get("findings") or [],
+        "passed_controls": [str(x) for x in (bundle.get("passed_controls") or [])],
+        "retracted_notes": [str(x) for x in (bundle.get("retracted_notes") or [])],
+        "limitations": [str(x) for x in (bundle.get("limitations") or [])],
+        "manifest_files": [
+            {
+                "rel_path": str(e.get("rel_path") or ""),
+                "category": str(e.get("category") or "other"),
+                "size_bytes": int(e.get("size_bytes") or 0),
+                "sha256": str(e.get("sha256") or "")[:16],
+            }
+            for e in (manifest.get("files") or [])
+        ],
+    }
+
+    safe_title = _html.escape(title, quote=True)
+    safe_json = _safe_inline_json(report_data)
+
+    # Extract static JS separately so we can lock CSP script-src to its exact SHA-256 hash (no 'unsafe-inline'!)
+    script_body = """
+(function () {
+  "use strict";
+  const rawEl = document.getElementById("audit-report-data");
+  const DATA = JSON.parse(rawEl ? rawEl.textContent : "{}");
+
+  function el(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const k of Object.keys(attrs)) {
+        if (k === "class") node.className = attrs[k];
+        else if (k === "style") node.setAttribute("style", attrs[k]);
+        else node.setAttribute(k, String(attrs[k]));
+      }
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function safeDataImg(uri) {
+    return (typeof uri === "string" && uri.startsWith("data:image/")) ? uri : "";
+  }
+
+  function ownArray(mapObj, key) {
+    if (!mapObj || typeof mapObj !== "object" || !Object.prototype.hasOwnProperty.call(mapObj, key)) return [];
+    const val = mapObj[key];
+    return Array.isArray(val) ? val : [];
+  }
+
+  const galleryList = Array.isArray(DATA.gallery) ? DATA.gallery : [];
+  const galleryById = Object.create(null);
+  galleryList.forEach((g, idx) => { galleryById[g.id] = idx; });
+
+  const findingsList = Array.isArray(DATA.findings) ? DATA.findings : [];
+  const findingById = Object.create(null);
+  findingsList.forEach(f => { findingById[f.id] = f; });
+
+  // Top bar
+  const dec = String(DATA.decision || "DRAFT");
+  const decBadge = document.getElementById("top-decision");
+  decBadge.textContent = dec;
+  decBadge.className = "badge " + (dec === "GO" ? "badge-go" : dec === "HOLD" ? "badge-hold" : "badge-fix");
+  const partialBadge = document.getElementById("top-partial");
+  if (DATA.partial) {
+    partialBadge.textContent = "阶段性草稿";
+    partialBadge.style.display = "inline-flex";
+  }
+  document.getElementById("top-title").textContent = DATA.title || "论文数据固化审查报告";
+  document.getElementById("nav-gallery").textContent = "② 图件画廊 (" + galleryList.length + ")";
+  document.getElementById("nav-findings").textContent = "③ 问题明细 (" + findingsList.length + ")";
+  document.getElementById("run-meta").textContent =
+    "Run: " + (DATA.run_id || "") + " ｜ UTC: " + (DATA.generated_at || "") + " ｜ 原稿校验: " + ((DATA.integrity && DATA.integrity.ok) ? "SHA-256 零修改" : "异常");
+  document.getElementById("btn-print").addEventListener("click", () => window.print());
+
+  // KPI strip
+  const counts = DATA.counts || {};
+  const embeddedGalleryCount = galleryList.filter(g => safeDataImg(g.data_uri)).length;
+  const kpiSpec = [
+    { label: "确认错误/不一致", val: counts.confirmed || 0, cls: (counts.confirmed || 0) > 0 ? "c-hold" : "c-go" },
+    { label: "需原始数据核实", val: counts.need_raw || 0, cls: (counts.need_raw || 0) > 0 ? "c-fix" : "" },
+    { label: "因材料限制无法核实", val: counts.unverifiable || 0, cls: "" },
+    { label: "已核实一致正向对照", val: counts.passed_controls || 0, cls: "c-go" },
+    { label: "可点击查看图件", val: embeddedGalleryCount, cls: "c-accent" },
+  ];
+  const kpiGrid = document.getElementById("kpi-grid");
+  kpiSpec.forEach(k => {
+    const box = el("div", { class: "kpi" });
+    box.appendChild(el("div", { class: "kpi-label" }, k.label));
+    box.appendChild(el("div", { class: "kpi-val " + k.cls }, String(k.val)));
+    kpiGrid.appendChild(box);
+  });
+
+  // Thesis & Conclusion
+  const bb = DATA.backbone || {};
+  document.getElementById("core-thesis").textContent = bb.core_thesis || DATA.decision_banner || "";
+  document.getElementById("overall-conclusion").textContent = DATA.summary_text || DATA.decision_banner || "";
+
+  let activeFindingFilter = "all";
+  let findingQuery = "";
+  const fFilters = document.getElementById("finding-filters");
+  let searchBox = null;
+
+  // Jump helper: automatically clears hidden filters/search so finding links NEVER fail silently!
+  function jumpToFinding(fid) {
+    closeLightbox();
+    let target = document.getElementById("finding-item-" + fid);
+    if (!target && findingById[fid]) {
+      activeFindingFilter = "all";
+      findingQuery = "";
+      if (searchBox) searchBox.value = "";
+      fFilters.querySelectorAll(".chip").forEach((c, i) => c.classList.toggle("active", i === 0));
+      renderFindings();
+      target = document.getElementById("finding-item-" + fid);
+    }
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.remove("flash");
+    void target.offsetWidth;
+    target.classList.add("flash");
+    setTimeout(() => target.classList.remove("flash"), 2000);
+  }
+
+  function makeFindingPill(fid) {
+    const f = findingById[fid];
+    if (!f) return null;
+    const isHigh = f.severity === "高" || f.verdict === "确认错误" || f.verdict === "确认不一致";
+    const btn = el("button", { type: "button", class: "pill-btn " + (isHigh ? "p-hold" : "p-fix") }, fid + " · " + (f.verdict || ""));
+    btn.addEventListener("click", () => jumpToFinding(fid));
+    return btn;
+  }
+
+  function makeFigPill(gid, customLabel) {
+    const idx = galleryById[gid];
+    if (idx === undefined) return null;
+    const g = galleryList[idx];
+    const lbl = customLabel || ("🔍 看图" + (g.page > 0 ? " p." + g.page : ""));
+    const btn = el("button", { type: "button", class: "pill-btn p-fig" }, lbl);
+    btn.addEventListener("click", () => openLightbox(idx));
+    return btn;
+  }
+
+  function normStatus(st) {
+    return (st === "ok" || st === "warn" || st === "issue" || st === "neutral") ? st : "warn";
+  }
+
+  // Architecture cards
+  const archGrid = document.getElementById("arch-grid");
+  const archItems = Array.isArray(bb.key_architecture) ? bb.key_architecture : [];
+  if (!archItems.length) {
+    archGrid.appendChild(el("div", { class: "empty-state" }, "暂无结构化模块卡片"));
+  } else {
+    archItems.forEach(item => {
+      const st = normStatus(item.status);
+      const card = el("div", { class: "arch-card st-" + st });
+      const top = el("div", { class: "arch-top" });
+      top.appendChild(el("span", { class: "arch-label" }, item.label || "模块"));
+      const stTxt = st === "issue" ? "存在冲突" : st === "warn" ? "待核实" : st === "ok" ? "一致" : "无关联问题";
+      const stCls = st === "issue" ? "badge-hold" : st === "warn" ? "badge-fix" : st === "ok" ? "badge-go" : "badge-muted";
+      top.appendChild(el("span", { class: "badge " + stCls }, stTxt));
+      card.appendChild(top);
+      card.appendChild(el("div", { class: "arch-val" }, item.value || ""));
+      const pills = el("div", { class: "pill-row" });
+      if (item.page_ref) pills.appendChild(el("span", { class: "badge badge-muted" }, item.page_ref));
+      (item.gallery_ids || []).forEach(gid => {
+        const pb = makeFigPill(gid);
+        if (pb) pills.appendChild(pb);
+      });
+      (item.linked_finding_ids || []).forEach(fid => {
+        const fp = makeFindingPill(fid);
+        if (fp) pills.appendChild(fp);
+      });
+      if (pills.childNodes.length) card.appendChild(pills);
+      archGrid.appendChild(card);
+    });
+  }
+
+  // Key Chains
+  const chainList = document.getElementById("chain-list");
+  const chainItems = Array.isArray(bb.key_chains) ? bb.key_chains : [];
+  if (!chainItems.length) {
+    document.getElementById("chains-head").style.display = "none";
+  } else {
+    chainItems.forEach(ch => {
+      const card = el("div", { class: "chain-card" });
+      const head = el("div", { class: "chain-title" });
+      head.appendChild(el("span", null, ch.title || "核心链条"));
+      const st = normStatus(ch.status);
+      head.appendChild(el("span", { class: "badge " + (st === "issue" ? "badge-hold" : st === "warn" ? "badge-fix" : "badge-go") }, st === "issue" ? "命中问题" : st === "warn" ? "需核实" : "复算一致"));
+      card.appendChild(head);
+      const stepsEl = el("div", { class: "chain-steps" });
+      (ch.steps || []).forEach((s, i) => {
+        if (i > 0) stepsEl.appendChild(el("span", { class: "chain-arrow" }, "→"));
+        stepsEl.appendChild(el("span", { class: "chain-step" }, s));
+      });
+      card.appendChild(stepsEl);
+      if (ch.verdict_note) card.appendChild(el("div", { class: "chain-note" }, ch.verdict_note));
+      const pills = el("div", { class: "pill-row" });
+      (ch.gallery_ids || []).forEach(gid => { const pb = makeFigPill(gid); if (pb) pills.appendChild(pb); });
+      (ch.linked_finding_ids || []).forEach(fid => { const fp = makeFindingPill(fid); if (fp) pills.appendChild(fp); });
+      if (pills.childNodes.length) card.appendChild(pills);
+      chainList.appendChild(card);
+    });
+  }
+
+  // Page/File Spine
+  const spineGrid = document.getElementById("spine-grid");
+  const secItems = Array.isArray(bb.sections) ? bb.sections : [];
+  if (!secItems.length) {
+    document.getElementById("spine-head").style.display = "none";
+  } else {
+    secItems.forEach(sec => {
+      const card = el("div", { class: "spine-card" });
+      const head = el("div", { class: "spine-head" });
+      head.appendChild(el("span", null, sec.page_or_section || ""));
+      const st = normStatus(sec.status);
+      const secTxt = st === "issue" ? "有冲突" : st === "warn" ? "待核实" : st === "ok" ? "一致" : "无关联问题";
+      const secCls = st === "issue" ? "badge-hold" : st === "warn" ? "badge-fix" : st === "ok" ? "badge-go" : "badge-muted";
+      head.appendChild(el("span", { class: "badge " + secCls }, secTxt));
+      card.appendChild(head);
+      card.appendChild(el("div", { class: "spine-sum" }, sec.summary || ""));
+      const pills = el("div", { class: "pill-row" });
+      (sec.gallery_ids || []).forEach(gid => { const pb = makeFigPill(gid, "🔍 查看该页图"); if (pb) pills.appendChild(pb); });
+      (sec.linked_finding_ids || []).forEach(fid => { const fp = makeFindingPill(fid); if (fp) pills.appendChild(fp); });
+      if (pills.childNodes.length) card.appendChild(pills);
+      spineGrid.appendChild(card);
+    });
+  }
+
+  // Gallery Section
+  let activeGalleryFilter = "all";
+  const gallerySub = document.getElementById("gallery-sub");
+  gallerySub.textContent = "共 " + galleryList.length + " 张图件（已内嵌 " + embeddedGalleryCount + " 张），支持全屏滚轮缩放、拖拽平移与侧边联动问题" +
+    ((DATA.gallery_notes && DATA.gallery_notes.length) ? (" ｜ " + DATA.gallery_notes.join("；")) : "");
+  const gFilters = document.getElementById("gallery-filters");
+  const gFilterDefs = [
+    { id: "all", label: "全部图件 (" + galleryList.length + ")" },
+    { id: "linked", label: "有关联问题 (" + galleryList.filter(g => (g.linked_finding_ids || []).length > 0).length + ")" },
+    { id: "figure_page", label: "图件渲染页" },
+    { id: "cited_page", label: "引证原文页" },
+    { id: "evidence_crop", label: "图像复用证据" },
+    { id: "source_image", label: "独立原始图片" },
+  ];
+  function renderGallery() {
+    const grid = document.getElementById("gallery-grid");
+    grid.textContent = "";
+    const filtered = galleryList.filter(g => {
+      if (activeGalleryFilter === "all") return true;
+      if (activeGalleryFilter === "linked") return (g.linked_finding_ids || []).length > 0;
+      return g.kind === activeGalleryFilter;
+    });
+    if (!filtered.length) {
+      grid.appendChild(el("div", { class: "empty-state" }, "当前筛选条件下没有图件。"));
+      return;
+    }
+    filtered.forEach(g => {
+      const gIdx = galleryById[g.id];
+      const card = el("article", { class: "fig-card" });
+      const wrap = el("div", { class: "fig-thumb-wrap" });
+      const uri = safeDataImg(g.data_uri);
+      if (uri) {
+        const img = el("img", { alt: g.title || "图件" });
+        img.src = uri;
+        wrap.appendChild(img);
+        wrap.appendChild(el("span", { class: "fig-zoom-hint" }, "🔍 点击放大查看"));
+        wrap.addEventListener("click", () => openLightbox(gIdx));
+      } else {
+        wrap.appendChild(el("div", { style: "padding:16px;color:#64748b;font-size:12.5px" }, "超出单文件内嵌上限，请查看本地文件：" + (g.source_rel_path || "")));
+      }
+      card.appendChild(wrap);
+      const body = el("div", { class: "fig-body" });
+      const trow = el("div", { class: "fig-title-row" });
+      trow.appendChild(el("span", { class: "fig-title" }, g.title || g.file));
+      trow.appendChild(el("span", { class: "badge badge-info" }, g.kind_label || g.kind));
+      body.appendChild(trow);
+      if (g.caption_excerpt) body.appendChild(el("div", { class: "fig-caption" }, g.caption_excerpt));
+      const pills = el("div", { class: "pill-row" });
+      if (uri) {
+        const openBtn = el("button", { type: "button", class: "pill-btn p-fig" }, "放大查看原图");
+        openBtn.addEventListener("click", () => openLightbox(gIdx));
+        pills.appendChild(openBtn);
+      }
+      (g.linked_finding_ids || []).forEach(fid => { const fp = makeFindingPill(fid); if (fp) pills.appendChild(fp); });
+      body.appendChild(pills);
+      card.appendChild(body);
+      grid.appendChild(card);
+    });
+  }
+  gFilterDefs.forEach(fd => {
+    const chip = el("button", { type: "button", class: "chip" + (fd.id === "all" ? " active" : "") }, fd.label);
+    chip.addEventListener("click", () => {
+      activeGalleryFilter = fd.id;
+      gFilters.querySelectorAll(".chip").forEach(c => c.classList.remove("active"));
+      chip.classList.add("active");
+      renderGallery();
+    });
+    gFilters.appendChild(chip);
+  });
+  renderGallery();
+
+  // Findings Section
+  const fFilterDefs = [
+    { id: "all", label: "全部 (" + findingsList.length + ")" },
+    { id: "confirmed", label: "确认错误/不一致" },
+    { id: "need_raw", label: "需原始数据核实" },
+    { id: "unverifiable", label: "无法核实" },
+    { id: "high", label: "仅高危" },
+  ];
+  fFilterDefs.forEach(fd => {
+    const chip = el("button", { type: "button", class: "chip" + (fd.id === "all" ? " active" : "") }, fd.label);
+    chip.addEventListener("click", () => {
+      activeFindingFilter = fd.id;
+      fFilters.querySelectorAll(".chip").forEach(c => c.classList.remove("active"));
+      chip.classList.add("active");
+      renderFindings();
+    });
+    fFilters.appendChild(chip);
+  });
+  searchBox = el("input", { type: "search", class: "search-input", placeholder: "搜索编号、关键词、页码或数值…" });
+  searchBox.addEventListener("input", () => { findingQuery = searchBox.value.trim().toLowerCase(); renderFindings(); });
+  fFilters.appendChild(searchBox);
+
+  function renderFindings() {
+    const listEl = document.getElementById("finding-list");
+    listEl.textContent = "";
+    const filtered = findingsList.filter(f => {
+      if (activeFindingFilter === "confirmed" && !(f.verdict === "确认错误" || f.verdict === "确认不一致")) return false;
+      if (activeFindingFilter === "need_raw" && f.verdict !== "需原始数据核实") return false;
+      if (activeFindingFilter === "unverifiable" && f.verdict !== "无法核实") return false;
+      if (activeFindingFilter === "high" && f.severity !== "高") return false;
+      if (findingQuery) {
+        const hay = [f.id, f.category, f.location, f.original_value, f.description, f.evidence, f.suggestion].join(" ").toLowerCase();
+        if (!hay.includes(findingQuery)) return false;
+      }
+      return true;
+    });
+    if (!filtered.length) {
+      listEl.appendChild(el("div", { class: "empty-state" }, "当前筛选条件下没有发现记录。"));
+      return;
+    }
+    filtered.forEach(f => {
+      const sev = f.severity || "中";
+      const sevCls = sev === "高" ? "sev-high" : sev === "中" ? "sev-mid" : "sev-low";
+      const card = el("article", { class: "finding-card " + sevCls, id: "finding-item-" + f.id });
+      const head = el("div", { class: "finding-head" });
+      const meta = el("div", { class: "finding-meta" });
+      meta.appendChild(el("span", { class: "finding-id" }, f.id || ""));
+      const sBadgeCls = sev === "高" ? "badge-hold" : sev === "中" ? "badge-fix" : "badge-muted";
+      meta.appendChild(el("span", { class: "badge " + sBadgeCls }, sev + "危"));
+      const vBadgeCls = (f.verdict === "确认错误" || f.verdict === "确认不一致") ? "badge-hold" : f.verdict === "需原始数据核实" ? "badge-fix" : "badge-muted";
+      meta.appendChild(el("span", { class: "badge " + vBadgeCls }, f.verdict || "待复核"));
+      meta.appendChild(el("span", { class: "finding-cat" }, f.category || ""));
+      head.appendChild(meta);
+
+      const figRow = el("div", { class: "pill-row", style: "margin-top:0;padding-top:0" });
+      const gids = ownArray(DATA.finding_to_gallery, f.id);
+      gids.forEach(gid => {
+        const idx = galleryById[gid];
+        if (idx === undefined) return;
+        const g = galleryList[idx];
+        const pb = makeFigPill(gid, "🔍 查看对应图页" + (g.page > 0 ? " (第" + g.page + "页)" : ""));
+        if (pb) figRow.appendChild(pb);
+      });
+      if (figRow.childNodes.length) head.appendChild(figRow);
+      card.appendChild(head);
+
+      if (f.location) card.appendChild(el("div", { class: "finding-loc mono" }, "定位：" + f.location));
+      card.appendChild(el("p", { class: "finding-desc" }, f.description || ""));
+
+      const kv = el("div", { class: "kv-grid" });
+      [
+        ["原始数值 / 原文引述", f.original_value],
+        ["复算与核查证据", f.evidence],
+        ["修改或核实建议", f.suggestion],
+      ].forEach(([k, v]) => {
+        if (!v) return;
+        const box = el("div", { class: "kv-box" });
+        box.appendChild(el("div", { class: "kv-k" }, k));
+        box.appendChild(el("div", { class: "kv-v" }, v));
+        kv.appendChild(box);
+      });
+      card.appendChild(kv);
+      listEl.appendChild(card);
+    });
+  }
+  renderFindings();
+
+  // Coverage, Passed Controls, Retracted Notes, Manifest
+  const covGrid = document.getElementById("coverage-grid");
+  function makeListPanel(titleTxt, items, openByDefault) {
+    const d = el("details", { class: "panel" });
+    if (openByDefault) d.setAttribute("open", "open");
+    const s = el("summary");
+    s.appendChild(el("span", null, titleTxt));
+    s.appendChild(el("span", { class: "badge badge-muted" }, String(items.length)));
+    d.appendChild(s);
+    if (!items.length) {
+      d.appendChild(el("p", { style: "font-size:13px;color:#64748b;margin:10px 0 0" }, "无"));
+    } else {
+      const ul = el("ul", { class: "clean-list" });
+      items.forEach(it => ul.appendChild(el("li", null, String(it))));
+      d.appendChild(ul);
+    }
+    return d;
+  }
+  covGrid.appendChild(makeListPanel("✅ 已核实一致的正向对照", DATA.passed_controls || [], true));
+  const cd = DATA.coverage_disclosure || {};
+  const covLines = [];
+  (cd.checked_automatically || []).forEach(x => covLines.push("[已自动检查] " + x));
+  (cd.partial_or_skipped || []).forEach(x => covLines.push("[受限/部分] " + x));
+  (cd.not_checked_automatically || []).forEach(x => covLines.push("[未自动检查] " + x));
+  (DATA.limitations || []).forEach(x => covLines.push("[局限性] " + x));
+  covGrid.appendChild(makeListPanel("📋 核查覆盖范围与局限性", covLines, true));
+  covGrid.appendChild(makeListPanel("↩️ 复核撤回与合并记录", DATA.retracted_notes || [], false));
+
+  // SHA-256 manifest panel
+  const mfPanel = el("details", { class: "panel" });
+  const mfSum = el("summary");
+  mfSum.appendChild(el("span", null, "🔒 原稿 SHA-256 固化清单"));
+  mfSum.appendChild(el("span", { class: "badge badge-go" }, (DATA.manifest_files || []).length + " 份"));
+  mfPanel.appendChild(mfSum);
+  const tbl = el("table", { class: "manifest-table" });
+  const thead = el("thead");
+  const htr = el("tr");
+  ["相对路径", "分类", "大小", "SHA-256（前16位）"].forEach(h => htr.appendChild(el("th", null, h)));
+  thead.appendChild(htr);
+  tbl.appendChild(thead);
+  const tbody = el("tbody");
+  (DATA.manifest_files || []).forEach(mf => {
+    const tr = el("tr");
+    tr.appendChild(el("td", { class: "mono" }, mf.rel_path));
+    tr.appendChild(el("td", null, mf.category));
+    tr.appendChild(el("td", null, String(mf.size_bytes) + " B"));
+    tr.appendChild(el("td", { class: "mono" }, mf.sha256 + "…"));
+    tbody.appendChild(tr);
+  });
+  tbl.appendChild(tbody);
+  mfPanel.appendChild(tbl);
+  covGrid.appendChild(mfPanel);
+
+  // Lightbox Zoom & Pan
+  const lb = document.getElementById("lightbox");
+  const lbImg = document.getElementById("lb-img");
+  const lbStage = document.getElementById("lb-stage");
+  const lbSide = document.getElementById("lb-side");
+  const lbTitle = document.getElementById("lb-title");
+  const lbZoomPct = document.getElementById("lb-zoom-pct");
+  const lbEmpty = el("div", { style: "color:#e2e8f0;font-size:13.5px;padding:24px;text-align:center;display:none" });
+  lbStage.appendChild(lbEmpty);
+  let lbIndex = 0;
+  let zoom = 1;
+  let panX = 0;
+  let panY = 0;
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+
+  function applyTransform() {
+    lbImg.style.transform = "translate(" + panX + "px, " + panY + "px) scale(" + zoom + ")";
+    lbZoomPct.textContent = Math.round(zoom * 100) + "%";
+  }
+  function resetTransform() { zoom = 1; panX = 0; panY = 0; applyTransform(); }
+
+  function renderLightboxItem() {
+    if (!galleryList.length) return;
+    const g = galleryList[lbIndex];
+    lbTitle.textContent = (lbIndex + 1) + " / " + galleryList.length + " · " + (g.title || g.file);
+    const uri = safeDataImg(g.data_uri);
+    if (uri) {
+      lbImg.src = uri;
+      lbImg.style.display = "block";
+      lbEmpty.style.display = "none";
+    } else {
+      lbImg.removeAttribute("src");
+      lbImg.style.display = "none";
+      lbEmpty.textContent = "该图件超出单文件内嵌上限，请查看本地文件：" + (g.source_rel_path || g.file || "");
+      lbEmpty.style.display = "block";
+    }
+    resetTransform();
+
+    lbSide.textContent = "";
+    lbSide.appendChild(el("div", { class: "lb-sec-title" }, "图件信息"));
+    lbSide.appendChild(el("div", { style: "font-size:13px;font-weight:700" }, g.title || ""));
+    lbSide.appendChild(el("div", { class: "mono", style: "font-size:11.5px;color:#64748b;word-break:break-all" }, (g.source_rel_path || g.file) + (g.width ? (" (" + g.width + "×" + g.height + ")") : "")));
+    if (g.subtitle) lbSide.appendChild(el("div", { style: "font-size:12.5px;color:#475569" }, g.subtitle));
+
+    lbSide.appendChild(el("div", { class: "lb-sec-title", style: "margin-top:6px" }, "关联审查发现 (" + (g.linked_finding_ids || []).length + ")"));
+    const lfids = g.linked_finding_ids || [];
+    if (!lfids.length) {
+      lbSide.appendChild(el("div", { style: "font-size:12.5px;color:#64748b" }, "该图页暂无直接绑定的问题条目。"));
+    } else {
+      lfids.forEach(fid => {
+        const f = findingById[fid];
+        if (!f) return;
+        const box = el("div", { class: "lb-finding" });
+        const top = el("div", { style: "display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px" });
+        top.appendChild(el("strong", null, fid + " · " + (f.verdict || "")));
+        const jbtn = el("button", { type: "button", class: "pill-btn" }, "跳转明细");
+        jbtn.addEventListener("click", () => jumpToFinding(fid));
+        top.appendChild(jbtn);
+        box.appendChild(top);
+        box.appendChild(el("div", { style: "color:#334155" }, f.description || ""));
+        lbSide.appendChild(box);
+      });
+    }
+
+    if (g.full_page_text) {
+      lbSide.appendChild(el("div", { class: "lb-sec-title", style: "margin-top:6px" }, "该页提取文本 / 图注"));
+      lbSide.appendChild(el("div", { class: "lb-raw-text" }, g.full_page_text));
+    }
+  }
+
+  function openLightbox(idx) {
+    if (!galleryList.length) return;
+    lbIndex = Math.max(0, Math.min(galleryList.length - 1, idx));
+    renderLightboxItem();
+    lb.classList.add("open");
+    document.body.style.overflow = "hidden";
+    document.getElementById("lb-close").focus();
+  }
+  function closeLightbox() {
+    lb.classList.remove("open");
+    document.body.style.overflow = "";
+  }
+
+  document.getElementById("lb-close").addEventListener("click", closeLightbox);
+  document.getElementById("lb-reset").addEventListener("click", resetTransform);
+  document.getElementById("lb-zoom-in").addEventListener("click", () => { zoom = Math.min(4, zoom + 0.35); applyTransform(); });
+  document.getElementById("lb-zoom-out").addEventListener("click", () => { zoom = Math.max(0.5, zoom - 0.35); applyTransform(); });
+  document.getElementById("lb-prev").addEventListener("click", () => {
+    if (!galleryList.length) return;
+    lbIndex = (lbIndex - 1 + galleryList.length) % galleryList.length;
+    renderLightboxItem();
+  });
+  document.getElementById("lb-next").addEventListener("click", () => {
+    if (!galleryList.length) return;
+    lbIndex = (lbIndex + 1) % galleryList.length;
+    renderLightboxItem();
+  });
+
+  lbStage.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.2 : -0.2;
+    zoom = Math.max(0.5, Math.min(4, zoom + delta));
+    applyTransform();
+  }, { passive: false });
+  lbStage.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    dragStartX = e.clientX - panX;
+    dragStartY = e.clientY - panY;
+    lbStage.classList.add("dragging");
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    panX = e.clientX - dragStartX;
+    panY = e.clientY - dragStartY;
+    applyTransform();
+  });
+  window.addEventListener("mouseup", () => {
+    dragging = false;
+    lbStage.classList.remove("dragging");
+  });
+  window.addEventListener("keydown", (e) => {
+    if (!lb.classList.contains("open")) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Escape") closeLightbox();
+    else if (e.key === "ArrowLeft") document.getElementById("lb-prev").click();
+    else if (e.key === "ArrowRight") document.getElementById("lb-next").click();
+    else if (e.key === "+" || e.key === "=") document.getElementById("lb-zoom-in").click();
+    else if (e.key === "-") document.getElementById("lb-zoom-out").click();
+    else if (e.key === "0") resetTransform();
+  });
+
+  // Expand all findings, gallery items & panels when printing / saving PDF
+  window.addEventListener("beforeprint", () => {
+    if (activeFindingFilter !== "all" || findingQuery) {
+      activeFindingFilter = "all";
+      findingQuery = "";
+      if (searchBox) searchBox.value = "";
+      fFilters.querySelectorAll(".chip").forEach((c, i) => c.classList.toggle("active", i === 0));
+      renderFindings();
+    }
+    if (activeGalleryFilter !== "all") {
+      activeGalleryFilter = "all";
+      gFilters.querySelectorAll(".chip").forEach((c, i) => c.classList.toggle("active", i === 0));
+      renderGallery();
+    }
+    document.querySelectorAll("details.panel").forEach(d => d.setAttribute("open", "open"));
+  });
+})();
+"""
+    js_sha256 = _b64.b64encode(hashlib.sha256(script_body.encode("utf-8")).digest()).decode("ascii")
+    csp_policy = (
+        f"default-src 'none'; base-uri 'none'; form-action 'none'; "
+        f"img-src data:; style-src 'unsafe-inline'; script-src 'sha256-{js_sha256}';"
+    )
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{csp_policy}">
+<title>{safe_title} · 可视化主干与图件报告</title>
+<style>
+:root {{
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --ink: #0f172a;
+  --ink-2: #475569;
+  --ink-3: #64748b;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --go: #0f766e;
+  --go-bg: #f0fdfa;
+  --go-bd: #99f6e4;
+  --fix: #b45309;
+  --fix-bg: #fffbeb;
+  --fix-bd: #fde68a;
+  --hold: #b91c1c;
+  --hold-bg: #fef2f2;
+  --hold-bd: #fecaca;
+  --accent: #4338ca;
+  --accent-bg: #eef2ff;
+  --accent-bd: #c7d2fe;
+  --radius: 12px;
+  --shadow: 0 1px 3px rgba(15,23,42,0.06), 0 1px 2px rgba(15,23,42,0.04);
+  --shadow-lg: 0 20px 50px rgba(15,23,42,0.35);
+}}
+* {{ box-sizing: border-box; }}
+html {{ scroll-behavior: smooth; }}
+body {{
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}}
+code, pre, .mono {{
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}}
+.topbar {{
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: rgba(255,255,255,0.92);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}}
+.topbar-inner {{
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 12px 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}}
+.brand {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}}
+.brand-title {{
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 480px;
+}}
+.badge {{
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}}
+.badge-go {{ background: var(--go-bg); color: var(--go); border-color: var(--go-bd); }}
+.badge-fix {{ background: var(--fix-bg); color: var(--fix); border-color: var(--fix-bd); }}
+.badge-hold {{ background: var(--hold-bg); color: var(--hold); border-color: var(--hold-bd); }}
+.badge-info {{ background: var(--accent-bg); color: var(--accent); border-color: var(--accent-bd); }}
+.badge-muted {{ background: #f1f5f9; color: var(--ink-2); border-color: var(--border); }}
+.nav-links {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}}
+.nav-link, .btn {{
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid transparent;
+  text-decoration: none;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}}
+.nav-link:hover, .btn:hover {{
+  background: #f1f5f9;
+  color: var(--ink);
+}}
+.btn-outline {{
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}}
+.btn-outline:hover {{ background: #f8fafc; border-color: var(--ink-3); }}
+.btn-accent {{
+  background: var(--accent-bg);
+  border-color: var(--accent-bd);
+  color: var(--accent);
+}}
+.btn-accent:hover {{ background: #e0e7ff; }}
+.container {{
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 24px 24px 64px;
+}}
+.section {{
+  margin-bottom: 32px;
+  scroll-margin-top: 76px;
+}}
+.section-head {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}}
+.section-title {{
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}}
+.section-sub {{
+  font-size: 13px;
+  color: var(--ink-3);
+}}
+.card {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 18px 20px;
+}}
+.kpi-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}}
+.kpi {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+}}
+.kpi-label {{ font-size: 12px; color: var(--ink-3); font-weight: 600; }}
+.kpi-val {{ font-size: 26px; font-weight: 800; margin-top: 4px; line-height: 1.15; }}
+.kpi-val.c-hold {{ color: var(--hold); }}
+.kpi-val.c-fix {{ color: var(--fix); }}
+.kpi-val.c-go {{ color: var(--go); }}
+.kpi-val.c-accent {{ color: var(--accent); }}
+.thesis-box {{
+  background: linear-gradient(135deg, #ffffff 0%, #f8faff 100%);
+  border: 1px solid var(--accent-bd);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 16px 20px;
+  margin-bottom: 16px;
+}}
+.thesis-kicker {{
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  margin-bottom: 6px;
+}}
+.thesis-text {{
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0 0 8px 0;
+}}
+.conclusion-text {{
+  font-size: 13.5px;
+  color: var(--ink-2);
+  margin: 0;
+}}
+.arch-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}}
+.arch-card {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}}
+.arch-card.st-issue {{ border-left: 4px solid var(--hold); }}
+.arch-card.st-warn {{ border-left: 4px solid var(--fix); }}
+.arch-card.st-ok {{ border-left: 4px solid var(--go); }}
+.arch-card.st-neutral {{ border-left: 4px solid var(--border-strong); }}
+.arch-top {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}}
+.arch-label {{ font-size: 14px; font-weight: 700; color: var(--ink); }}
+.arch-val {{ font-size: 13px; color: var(--ink-2); word-break: break-word; }}
+.pill-row {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
+}}
+.pill-btn {{
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--ink);
+  cursor: pointer;
+}}
+.pill-btn:hover {{ background: #e2e8f0; }}
+.pill-btn.p-fig {{ background: var(--accent-bg); border-color: var(--accent-bd); color: var(--accent); }}
+.pill-btn.p-fig:hover {{ background: #e0e7ff; }}
+.pill-btn.p-hold {{ background: var(--hold-bg); border-color: var(--hold-bd); color: var(--hold); }}
+.pill-btn.p-fix {{ background: var(--fix-bg); border-color: var(--fix-bd); color: var(--fix); }}
+.chain-list {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}}
+.chain-card {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+}}
+.chain-title {{
+  font-size: 13.5px;
+  font-weight: 700;
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}}
+.chain-steps {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}}
+.chain-step {{
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  color: var(--ink);
+}}
+.chain-arrow {{ color: var(--ink-3); font-weight: 700; font-size: 13px; }}
+.chain-note {{ font-size: 12px; color: var(--ink-2); }}
+.spine-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 10px;
+}}
+.spine-card {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}}
+.spine-head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+}}
+.spine-sum {{ font-size: 12.5px; color: var(--ink-2); }}
+
+/* Gallery */
+.filter-bar {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}}
+.chip {{
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  cursor: pointer;
+}}
+.chip.active {{
+  background: var(--ink);
+  color: #ffffff;
+  border-color: var(--ink);
+}}
+.search-input {{
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  font-size: 13px;
+  min-width: 220px;
+  background: var(--surface);
+  color: var(--ink);
+}}
+.gallery-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 16px;
+}}
+.fig-card {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}}
+.fig-card:hover {{
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(15,23,42,0.10);
+}}
+.fig-thumb-wrap {{
+  position: relative;
+  background: #f1f5f9;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  cursor: zoom-in;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-bottom: 1px solid var(--border);
+}}
+.fig-thumb-wrap img {{
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #ffffff;
+  transition: transform 0.2s ease;
+}}
+.fig-thumb-wrap:hover img {{ transform: scale(1.03); }}
+.fig-zoom-hint {{
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  background: rgba(15,23,42,0.78);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 6px;
+  pointer-events: none;
+}}
+.fig-body {{
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: 1;
+}}
+.fig-title-row {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}}
+.fig-title {{ font-size: 14px; font-weight: 700; color: var(--ink); }}
+.fig-caption {{ font-size: 12.5px; color: var(--ink-2); }}
+
+/* Findings */
+.finding-list {{ display: flex; flex-direction: column; gap: 12px; }}
+.finding-card {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 16px 18px;
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}}
+.finding-card.sev-high {{ border-left: 4px solid var(--hold); }}
+.finding-card.sev-mid {{ border-left: 4px solid var(--fix); }}
+.finding-card.sev-low {{ border-left: 4px solid #64748b; }}
+.finding-card.flash {{
+  box-shadow: 0 0 0 3px var(--accent-bd), var(--shadow);
+  border-color: var(--accent);
+}}
+.finding-head {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}}
+.finding-meta {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+.finding-id {{ font-size: 15px; font-weight: 800; }}
+.finding-cat {{ font-size: 14px; font-weight: 700; color: var(--ink); }}
+.finding-loc {{
+  font-size: 12px;
+  color: var(--ink-3);
+  background: var(--surface-alt);
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  margin-bottom: 10px;
+  word-break: break-word;
+}}
+.finding-desc {{ font-size: 14px; color: var(--ink); margin: 0 0 10px 0; }}
+.kv-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}}
+.kv-box {{
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}}
+.kv-k {{ font-size: 11.5px; font-weight: 700; color: var(--ink-3); margin-bottom: 4px; }}
+.kv-v {{ font-size: 12.5px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; }}
+
+/* Coverage & Passed */
+.acc-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 14px; }}
+details.panel {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 14px 18px;
+}}
+details.panel summary {{
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--ink);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}}
+details.panel summary::-webkit-details-marker {{ display: none; }}
+.clean-list {{
+  margin: 12px 0 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--ink-2);
+}}
+.clean-list li {{ margin-bottom: 6px; }}
+.manifest-table {{
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+  font-size: 12.5px;
+}}
+.manifest-table th, .manifest-table td {{
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+}}
+.manifest-table th {{ color: var(--ink-3); font-weight: 700; background: var(--surface-alt); }}
+
+/* Interactive Lightbox */
+.lightbox {{
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(15,23,42,0.88);
+  backdrop-filter: blur(6px);
+  display: none;
+  flex-direction: column;
+}}
+.lightbox.open {{ display: flex; }}
+.lb-bar {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: rgba(15,23,42,0.95);
+  color: #f8fafc;
+  border-bottom: 1px solid rgba(255,255,255,0.12);
+}}
+.lb-title {{ font-size: 14px; font-weight: 700; }}
+.lb-controls {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+.lb-btn {{
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255,255,255,0.22);
+  background: rgba(255,255,255,0.08);
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}}
+.lb-btn:hover {{ background: rgba(255,255,255,0.20); }}
+.lb-main {{
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 370px;
+}}
+@media (max-width: 960px) {{
+  .lb-main {{ grid-template-columns: 1fr; grid-template-rows: 1fr 260px; }}
+}}
+.lb-stage {{
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  user-select: none;
+}}
+.lb-stage.dragging {{ cursor: grabbing; }}
+.lb-stage img {{
+  max-width: 94%;
+  max-height: 92%;
+  object-fit: contain;
+  background: #ffffff;
+  border-radius: 6px;
+  box-shadow: var(--shadow-lg);
+  transform-origin: center center;
+  transition: transform 0.06s linear;
+  pointer-events: none;
+}}
+.lb-side {{
+  background: #ffffff;
+  color: var(--ink);
+  border-left: 1px solid var(--border);
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}}
+.lb-sec-title {{ font-size: 12px; font-weight: 800; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.05em; }}
+.lb-finding {{
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--surface-alt);
+  font-size: 12.5px;
+}}
+.lb-raw-text {{
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  max-height: 300px;
+  overflow-y: auto;
+}}
+.empty-state {{
+  padding: 24px;
+  text-align: center;
+  color: var(--ink-3);
+  font-size: 13.5px;
+  background: var(--surface);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+}}
+@media print {{
+  .topbar, .filter-bar, .lightbox, .pill-btn.p-fig {{ display: none !important; }}
+  body {{ background: #ffffff; }}
+  .card, .finding-card, .fig-card {{ box-shadow: none; break-inside: avoid; }}
+}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span id="top-decision" class="badge"></span>
+      <span id="top-partial" class="badge badge-fix" style="display:none"></span>
+      <span id="top-title" class="brand-title"></span>
+    </div>
+    <nav class="nav-links">
+      <a class="nav-link" href="#backbone">① 核心主干</a>
+      <a class="nav-link" href="#gallery" id="nav-gallery">② 图件画廊</a>
+      <a class="nav-link" href="#findings" id="nav-findings">③ 问题明细</a>
+      <a class="nav-link" href="#coverage">④ 对照与覆盖</a>
+      <button type="button" class="btn btn-outline" id="btn-print">打印 / 存PDF</button>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+  <section class="section" id="backbone">
+    <div class="section-head">
+      <h2 class="section-title">① 文档核心主干与审查结论总览</h2>
+      <span class="section-sub" id="run-meta"></span>
+    </div>
+    <div class="kpi-grid" id="kpi-grid"></div>
+    <div class="thesis-box">
+      <div class="thesis-kicker">文档核心主干 · Executive Backbone</div>
+      <p class="thesis-text" id="core-thesis"></p>
+      <p class="conclusion-text" id="overall-conclusion"></p>
+    </div>
+    <div class="section-head" style="margin-top:16px">
+      <h3 style="margin:0;font-size:15px">关键结构模块与状态映射</h3>
+      <span class="section-sub">点击卡片内「看图」直接放大原页，点击编号跳转对应问题</span>
+    </div>
+    <div class="arch-grid" id="arch-grid"></div>
+    <div class="section-head" style="margin-top:16px" id="chains-head">
+      <h3 style="margin:0;font-size:15px">核心数值与证据链条</h3>
+      <span class="section-sub">一屏串联关键数值推导与核查状态</span>
+    </div>
+    <div class="chain-list" id="chain-list"></div>
+    <div class="section-head" style="margin-top:16px" id="spine-head">
+      <h3 style="margin:0;font-size:15px">逐页 / 逐文件主干导览</h3>
+      <span class="section-sub">点击任意页卡「查看该页图」直接打开缩放灯箱</span>
+    </div>
+    <div class="spine-grid" id="spine-grid"></div>
+  </section>
+
+  <section class="section" id="gallery">
+    <div class="section-head">
+      <h2 class="section-title">② 图件画廊（点击任意图片放大缩放）</h2>
+      <span class="section-sub" id="gallery-sub"></span>
+    </div>
+    <div class="filter-bar" id="gallery-filters"></div>
+    <div class="gallery-grid" id="gallery-grid"></div>
+  </section>
+
+  <section class="section" id="findings">
+    <div class="section-head">
+      <h2 class="section-title">③ 审查发现与独立复算证据</h2>
+      <span class="section-sub">每条问题均可一键弹出对应图页对照核查</span>
+    </div>
+    <div class="filter-bar" id="finding-filters"></div>
+    <div class="finding-list" id="finding-list"></div>
+  </section>
+
+  <section class="section" id="coverage">
+    <div class="section-head">
+      <h2 class="section-title">④ 正向对照、覆盖边界与固化清单</h2>
+      <span class="section-sub">完整保留已验证一致项、撤回记录与 SHA-256 指纹</span>
+    </div>
+    <div class="acc-grid" id="coverage-grid"></div>
+  </section>
+</main>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="图件放大查看器">
+  <div class="lb-bar">
+    <div class="lb-title" id="lb-title"></div>
+    <div class="lb-controls">
+      <button type="button" class="lb-btn" id="lb-prev">← 上一张</button>
+      <button type="button" class="lb-btn" id="lb-next">下一张 →</button>
+      <button type="button" class="lb-btn" id="lb-zoom-out">－ 缩小</button>
+      <span id="lb-zoom-pct" style="font-size:12px;min-width:44px;text-align:center">100%</span>
+      <button type="button" class="lb-btn" id="lb-zoom-in">＋ 放大</button>
+      <button type="button" class="lb-btn" id="lb-reset">重置</button>
+      <button type="button" class="lb-btn" id="lb-close">✕ 关闭 (Esc)</button>
+    </div>
+  </div>
+  <div class="lb-main">
+    <div class="lb-stage" id="lb-stage">
+      <img id="lb-img" alt="图件预览">
+    </div>
+    <aside class="lb-side" id="lb-side"></aside>
+  </div>
+</div>
+
+<script id="audit-report-data" type="application/json">{safe_json}</script>
+<script>{script_body}</script>
+</body>
+</html>
+"""
+    atomic_write_text(out_path, html_doc, encoding="utf-8")
+
+
 def cmd_export_report(args: argparse.Namespace) -> int:
     findings_path = Path(args.findings).expanduser().resolve()
     manifest_path = Path(args.manifest).expanduser().resolve()
@@ -8135,6 +10471,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
     csv_name = "核查发现清单_阶段性草稿.csv" if is_partial else "核查发现清单.csv"
     xlsx_name = "核查追踪表_阶段性草稿.xlsx" if is_partial else "核查追踪表.xlsx"
     docx_name = "论文数据固化核查报告_阶段性草稿.docx" if is_partial else "论文数据固化核查报告.docx"
+    html_name = "核查可视化报告_阶段性草稿.html" if is_partial else "核查可视化报告.html"
     bundle_name = "solidification_bundle.partial.json" if is_partial else "solidification_bundle.json"
 
     # Author annotations with stable finding_key & run_id isolation (fixes P0-2 cross-round A-01 collision!):
@@ -8245,6 +10582,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
     staged_csv = staging_data_dir / csv_name
     staged_xlsx = staging_data_dir / xlsx_name
     staged_docx = staging_data_dir / docx_name
+    staged_html = staging_data_dir / html_name
     staged_bundle = staging_data_dir / bundle_name
 
     # 1a. Build staged CSV checklist (with finding_key, run_id, and CSV formula injection protection! Fixes P0-2 & P0-7)
@@ -8632,7 +10970,25 @@ def cmd_export_report(args: argparse.Namespace) -> int:
     rel_docx = rel_data_dir / docx_name
     rel_xlsx = rel_data_dir / xlsx_name
     rel_csv = rel_data_dir / csv_name
+    rel_html = rel_data_dir / html_name
     rel_bundle = rel_data_dir / bundle_name
+
+    # 2b. Build interactive self-contained HTML visual report (document backbone + click-to-zoom figure gallery)
+    extracted_docs_list: list[dict[str, Any]] = []
+    ext_txt_fp = run_dir / "extracted_text.json"
+    if ext_txt_fp.is_file() and not ext_txt_fp.is_symlink():
+        try:
+            ext_obj = json.loads(ext_txt_fp.read_text(encoding="utf-8"))
+            if isinstance(ext_obj, dict) and isinstance(ext_obj.get("documents"), list):
+                extracted_docs_list = ext_obj["documents"]
+        except Exception:
+            pass
+    gallery_items, finding_to_gallery, gallery_notes = _collect_visual_gallery(
+        run_dir, manifest, findings, extracted_docs_list
+    )
+    document_backbone = _normalize_or_build_document_backbone(
+        payload, manifest, findings, passed_controls, extracted_docs_list, gallery_items, finding_to_gallery
+    )
 
     try:
         portable_manifest_ref = str(manifest_path.relative_to(out_dir)).replace("\\", "/")
@@ -8659,6 +11015,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
             for e in manifest.get("files", [])
         ],
         "outputs": {
+            "html": f"data/{html_name}",
             "docx": f"data/{docx_name}",
             "xlsx": f"data/{xlsx_name}",
             "csv": f"data/{csv_name}",
@@ -8675,6 +11032,12 @@ def cmd_export_report(args: argparse.Namespace) -> int:
             "passed_controls": len(passed_controls),
         },
         "overall_conclusion": summary_text,
+        "document_backbone": document_backbone,
+        "visual_gallery_summary": {
+            "item_count": len(gallery_items),
+            "embedded_count": sum(1 for g in gallery_items if g.get("data_uri")),
+            "notes": gallery_notes,
+        },
         "coverage_disclosure": coverage_disclosure,
         "retracted_notes": retracted_notes,
         "author_responses": author_responses,
@@ -8683,6 +11046,23 @@ def cmd_export_report(args: argparse.Namespace) -> int:
         "passed_controls": passed_controls,
         "limitations": limitations,
     }
+    _build_visual_html_report(
+        staged_html,
+        title=title,
+        decision_code=decision_code,
+        decision_banner=decision_banner,
+        summary_text=summary_text,
+        run_id=run_id,
+        release_tag=release_tag,
+        generated_at_utc=generated_at_utc,
+        is_partial=is_partial,
+        manifest=manifest,
+        bundle=bundle,
+        backbone=document_backbone,
+        gallery_items=gallery_items,
+        finding_to_gallery=finding_to_gallery,
+        gallery_notes=gallery_notes,
+    )
     atomic_write_json(staged_bundle, bundle)
 
     rocrate_rel, bagit_rel = _write_rocrate_and_bagit(
@@ -8708,7 +11088,8 @@ def cmd_export_report(args: argparse.Namespace) -> int:
         return 2
 
     # 4. Atomic publish: move complete staging folder into immutable releases/<release_tag>/ first,
-    #    then atomically update ALL 5 files (DOCX, XLSX, CSV, Bundle, Pointer) inside ONE rollback transaction!
+    #    then atomically update ALL 6 files (HTML, DOCX, XLSX, CSV, Bundle, Pointer) inside ONE rollback transaction!
+    final_html = out_dir / html_name
     final_docx = out_dir / docx_name
     final_xlsx = out_dir / xlsx_name
     final_csv = out_dir / csv_name
@@ -8738,10 +11119,12 @@ def cmd_export_report(args: argparse.Namespace) -> int:
                 "partial": is_partial,
                 "release_dir": rel_base,
                 "bundle_path": f"{rel_base}/data/{bundle_name}",
+                "html_path": f"{rel_base}/data/{html_name}",
                 "docx_path": f"{rel_base}/data/{docx_name}",
                 "xlsx_path": f"{rel_base}/data/{xlsx_name}",
                 "csv_path": f"{rel_base}/data/{csv_name}",
                 "convenience_bundle_path": bundle_name,
+                "convenience_html_path": html_name,
                 "convenience_docx_path": docx_name,
                 "convenience_xlsx_path": final_xlsx.name,
                 "convenience_csv_path": final_csv.name,
@@ -8756,6 +11139,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
 
     prev_backups: list[tuple[Path, bytes | None]] = []
     pairs = [
+        (rel_html, final_html),
         (rel_docx, final_docx),
         (rel_xlsx, final_xlsx),
         (rel_csv, final_csv),
@@ -8839,12 +11223,13 @@ def cmd_export_report(args: argparse.Namespace) -> int:
         decision=decision_code,
         release_dir=str(release_dir),
         bundle_path=str(rel_bundle),
+        html_path=str(rel_html),
         docx_path=str(rel_docx),
         xlsx_path=str(rel_xlsx),
         csv_path=str(rel_csv),
     )
 
-    # Deterministic terminal summary_markdown with decision badge, coverage disclosure & true severity-ranked risks
+    # Deterministic terminal summary_markdown with decision badge, core backbone preview, coverage disclosure & true severity-ranked risks
     top_md_lines = [
         f"- **[{f.get('severity', '中')} · {'待复核' if f.get('verification_status') != 'verified' else (f.get('verdict') or '已复核')}] {f['id']}** `{_verbatim_text(f.get('location', ''))}` — {_clean_prose_md(f.get('description', ''))}"
         for f in ranked_priority[:3]
@@ -8856,12 +11241,14 @@ def cmd_export_report(args: argparse.Namespace) -> int:
         if is_partial
         else f"- 修改后复核：`/audit --recheck \"{recheck_target}\"`"
     )
+    thesis_preview = _clean_prose_md(str(document_backbone.get("core_thesis") or ""))[:220]
     summary_md = "\n".join(
         [
             f"### 论文数据固化审查结果 · `{decision_code}`",
             decision_banner,
+            *(["", f"- 文档核心主干：{thesis_preview}"] if thesis_preview else []),
             "",
-            f"- 确认问题：**{len(verified_confirmed)}** 项｜待原始数据核实：**{len(need_raw)}** 项｜无法核实：**{len(unverifiable)}** 项｜正向对照：**{len(passed_controls)}** 项",
+            f"- 确认问题：**{len(verified_confirmed)}** 项｜待原始数据核实：**{len(need_raw)}** 项｜无法核实：**{len(unverifiable)}** 项｜正向对照：**{len(passed_controls)}** 项｜可看图件：**{len(gallery_items)}** 张",
             f"- 完整性校验：{integrity_label}（只读保护拦截 {guard_blocks} 次）",
             f"- 已自动检查：{'；'.join(coverage_disclosure['checked_automatically'])}",
             *(
@@ -8873,6 +11260,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
             *(["", "**高优先项：**", *top_md_lines] if top_md_lines else []),
             "",
             "**快速操作：**",
+            f"- 打开可视化主干与图件报告（推荐 · 点击放大看图）：`{open_cmd} \"{final_html}\"`",
             f"- 打开 Word 报告：`{open_cmd} \"{final_docx}\"`",
             f"- 填写 Excel 追踪表：`{open_cmd} \"{final_xlsx}\"`",
             next_step_cmd,
@@ -8889,6 +11277,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
                 "decision": decision_code,
                 "published": True,
                 "partial": is_partial,
+                "html_path": str(final_html),
                 "docx_path": str(final_docx),
                 "xlsx_path": str(final_xlsx),
                 "csv_path": str(final_csv),
@@ -8898,6 +11287,7 @@ def cmd_export_report(args: argparse.Namespace) -> int:
                 "bagit_manifest_path": str(release_dir / bagit_rel),
                 "integrity_ok": True,
                 "counts": bundle["counts"],
+                "gallery_count": len(gallery_items),
                 "summary_markdown": summary_md,
             },
             ensure_ascii=False,

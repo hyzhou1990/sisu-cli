@@ -6,7 +6,7 @@ let meta = #{
         #{ title: "Inventory", detail: "Preflight env, run-scoped lock & SHA-256 manifest, deterministic scan, lineage, figures, and recheck diff" },
         #{ title: "Parallel Audit", detail: "Run isolated execute-only audit lanes in parallel with bound domain Skills" },
         #{ title: "Cross-Verify", detail: "Adversarially re-verify every candidate finding, drop false positives, and run optional author rebuttal" },
-        #{ title: "Export", detail: "Transactional staging, integrity gate, atomic publish (.docx/.xlsx/.csv/bundle), and run-owned unlock" },
+        #{ title: "Export", detail: "Transactional staging, integrity gate, atomic publish (.html/.docx/.xlsx/.csv/bundle), and run-owned unlock" },
     ],
 };
 
@@ -714,6 +714,55 @@ let verified_schema = #{
         "title": #{ "type": "string" },
         "overall_conclusion": #{ "type": "string" },
         "audit_completed": #{ "type": "boolean" },
+        "document_backbone": #{
+            "type": "object",
+            "properties": #{
+                "core_thesis": #{ "type": "string" },
+                "key_architecture": #{
+                    "type": "array",
+                    "maxItems": 12,
+                    "items": #{
+                        "type": "object",
+                        "properties": #{
+                            "label": #{ "type": "string" },
+                            "value": #{ "type": "string" },
+                            "status": #{ "type": "string", "enum": ["ok", "warn", "issue"] },
+                            "page_ref": #{ "type": "string" },
+                            "linked_finding_ids": #{ "type": "array", "items": #{ "type": "string" } },
+                        },
+                        "required": ["label", "value", "status"],
+                    },
+                },
+                "key_chains": #{
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": #{
+                        "type": "object",
+                        "properties": #{
+                            "title": #{ "type": "string" },
+                            "steps": #{ "type": "array", "items": #{ "type": "string" } },
+                            "verdict_note": #{ "type": "string" },
+                            "linked_finding_ids": #{ "type": "array", "items": #{ "type": "string" } },
+                        },
+                        "required": ["title", "steps"],
+                    },
+                },
+                "sections": #{
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": #{
+                        "type": "object",
+                        "properties": #{
+                            "page_or_section": #{ "type": "string" },
+                            "summary": #{ "type": "string" },
+                            "linked_finding_ids": #{ "type": "array", "items": #{ "type": "string" } },
+                        },
+                        "required": ["page_or_section", "summary"],
+                    },
+                },
+            },
+            "required": ["core_thesis", "key_architecture", "key_chains", "sections"],
+        },
         "retracted_notes": #{
             "type": "array",
             "maxItems": 150,
@@ -761,7 +810,8 @@ let verify_prompt = "You are Phase 3 (Adversarial Verifier) of the SiSu /audit p
     + "2. Assign clean sequential IDs (A-01.. for verified 确认错误/确认不一致; P-01.. for verified 需原始数据核实/无法核实) and set `verification_status: \"verified\"` on every verified item.\n"
     + "3. Re-check high-risk findings directly against raw Excel cell ranges, headers, Methods formulas, and PDF text/legends (`extracted_text.json` / `" + inv_mirror_dir + "`). RETRACT false positives caused by header shifts, legitimate shared controls, rounding, or valid alternative method formulas.\n"
     + "4. Preserve exact mathematical formulas and raw values verbatim in `original_value` and `evidence`.\n"
-    + "5. Set `audit_completed: true` when verification finishes, and write a concise objective Chinese `overall_conclusion` (no diff prose against prior versions).\n\n"
+    + "5. Set `audit_completed: true` when verification finishes, and write a concise objective Chinese `overall_conclusion` (no diff prose against prior versions).\n"
+    + "6. Populate `document_backbone` concisely in Chinese strictly grounded in the audited materials (`core_thesis` summarizing what the paper/design proposes, `key_architecture` cards for key modules/domains/parameters with `status` ok|warn|issue and `page_ref` + `linked_finding_ids`, `key_chains` for key numeric/evidence flows, and `sections` per page/file) so readers grasp the core backbone and linked findings in one screen.\n\n"
     + "OS-enforced read-only mirror directory: " + inv_mirror_dir + "\n"
     + "Manifest: " + inv_manifest_path + "\n"
     + (if inv_extracted_text_path != "" { "Extracted plain text cache: " + inv_extracted_text_path + "\n" } else { "" })
@@ -1032,6 +1082,7 @@ let export_schema = #{
     "properties": #{
         "published": #{ "type": "boolean" },
         "decision": #{ "type": "string" },
+        "html_path": #{ "type": "string" },
         "docx_path": #{ "type": "string" },
         "xlsx_path": #{ "type": "string" },
         "csv_path": #{ "type": "string" },
@@ -1072,7 +1123,7 @@ let export_prompt = "You are Phase 4 (Transactional Export & Integrity Unlock) o
     + "\"" + inv_python_bin + "\" \"" + tool_script + "\" unlock --run-id \"" + inv_run_id + "\" --manifest \"" + inv_manifest_path + "\"" + lock_token_flag + "; UNL_RC=$?\n"
     + "echo \"EXP_RC=$EXP_RC UNL_RC=$UNL_RC\"\n"
     + "```\n"
-    + "Read exact fields (`published`, `decision`, `integrity_ok`, `unlock_ok` = UNL_RC==0 & unlock `ok==true`, `docx_path`, `xlsx_path`, `csv_path`, `bundle_path`, `counts`, and verbatim `summary_markdown`) from the JSON outputs and return `export_schema`.\n";
+    + "Read exact fields (`published`, `decision`, `integrity_ok`, `unlock_ok` = UNL_RC==0 & unlock `ok==true`, `html_path`, `docx_path`, `xlsx_path`, `csv_path`, `bundle_path`, `counts`, and verbatim `summary_markdown`) from the JSON outputs and return `export_schema`.\n";
 
 let export_res = agent(
     export_prompt,
@@ -1142,6 +1193,7 @@ complete(#{
     published: exp_published,
     integrity_ok: exp_integrity,
     unlock_ok: exp_unlock,
+    html_path: if type_of(exp.html_path) == "string" { exp.html_path } else { "" },
     docx_path: exp.docx_path,
     xlsx_path: exp.xlsx_path,
     csv_path: exp.csv_path,
