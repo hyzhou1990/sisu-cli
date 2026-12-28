@@ -22,6 +22,7 @@
   "main": "dist/main.js",
   "files": [
     "dist",
+    "assets/advisor/workflows",
     "assets/paper-audit/workflows",
     "assets/paper-audit/hooks/*.py",
     "assets/paper-audit/skills",
