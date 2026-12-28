@@ -4274,6 +4274,197 @@ class TestPaperAuditRegressionGates(unittest.TestCase):
         self.assertIn('"html_path":', rhai_src)
         self.assertIn("html_path:", rhai_src)
 
+    def test_pr51_closed_loop_html_rebuttal_and_edge_hardening(self) -> None:
+        """PR #51 regression gates:
+        1. Page-before-filename bracketed refs (`第3页（main.pdf）与第7页（supp.pdf）`, `p. 2 (main.pdf)`)
+        2. Duplicate basenames across subdirectories (`a/main.pdf` vs `b/main.pdf`) skipped unless full path given
+        3. Non-finite float32 (NaN/Inf), all-NaN float32, and constant 16-bit image previews handled cleanly
+        4. Exact omission counts when mirror_dir is None or cited page is out-of-range
+        5. HTML closed-loop rebuttal UI + auto-discovery of `核查回填反馈_*.csv` in `preflight` -> `recheck-diff`
+        """
+        import base64 as _b64
+        import hashlib as _hl
+        import io as _io
+        import re as _re
+        import fitz
+        import numpy as _np
+        from PIL import Image
+
+        # 1. Bracketed page-before-filename binding + cross-file paren non-regression!
+        multi_mf = [
+            {"rel_path": "main.pdf", "ext": ".pdf"},
+            {"rel_path": "supp.pdf", "ext": ".pdf"},
+        ]
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "第3页（main.pdf）与第7页（supp.pdf）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 7)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "p. 2 (main.pdf), p. 5 (supp.pdf)"}, multi_mf),
+            [("main.pdf", 2), ("supp.pdf", 5)],
+        )
+        # Cross-file parenthetical citation MUST NOT mis-bind page 3 to supp.pdf!
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf 第3页（supp.pdf 第5页）"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 5)],
+        )
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf p. 3 (supp.pdf p. 5)"}, multi_mf),
+            [("main.pdf", 3), ("supp.pdf", 5)],
+        )
+        # Bracket-bound filename MUST NOT hijack subsequent pages in same sentence!
+        self.assertEqual(
+            pa._extract_finding_page_refs({"location": "main.pdf 第1页（supp.pdf），第5页"}, multi_mf),
+            [("supp.pdf", 1), ("main.pdf", 5)],
+        )
+
+        # 2. Ambiguous duplicate basenames across subdirectories MUST NOT silently bind to first file!
+        dup_mf = [
+            {"rel_path": "a/main.pdf", "ext": ".pdf"},
+            {"rel_path": "b/main.pdf", "ext": ".pdf"},
+        ]
+        self.assertEqual(pa._extract_finding_page_refs({"location": "main.pdf p. 3"}, dup_mf), [])
+        self.assertEqual(pa._extract_finding_page_refs({"location": "b/main.pdf p. 3"}, dup_mf), [("b/main.pdf", 3)])
+
+        # 3a. Float32 TIFF with NaN and Inf pixels -> scales finite pixels cleanly without turning solid black!
+        f32 = _np.linspace(10.0, 500.0, 64 * 64, dtype=_np.float32).reshape(64, 64)
+        f32[0, 0] = _np.nan
+        f32[0, 1] = _np.inf
+        f32[0, 2] = -_np.inf
+        buf_f = _io.BytesIO()
+        Image.fromarray(f32, mode="F").save(buf_f, format="TIFF")
+        uri_f, _, _, _, notes_f = pa._encode_preview_image_data_uri(buf_f.getvalue(), ext_hint=".tif")
+        self.assertTrue(uri_f.startswith("data:image/jpeg;base64,"))
+        self.assertTrue(any("NaN/Inf" in n for n in notes_f), f"Expected NaN/Inf notice: {notes_f}")
+        dec_f = _np.asarray(Image.open(_io.BytesIO(_b64.b64decode(uri_f.split(",", 1)[1]))).convert("L"))
+        self.assertGreater(int(dec_f.max()), 210, "Float32 finite gradient collapsed to black!")
+
+        # 3b. All-NaN float32 TIFF -> cleanly omitted with explicit notice
+        all_nan = _np.full((16, 16), _np.nan, dtype=_np.float32)
+        buf_nan = _io.BytesIO()
+        Image.fromarray(all_nan, mode="F").save(buf_nan, format="TIFF")
+        uri_nan, _, _, _, notes_nan = pa._encode_preview_image_data_uri(buf_nan.getvalue(), ext_hint=".tif")
+        self.assertEqual(uri_nan, "")
+        self.assertTrue(any("不含有效有限像素" in n for n in notes_nan))
+
+        # 3c. Constant 16-bit PNG -> renders mid-gray (~128) with explicit notice instead of solid black
+        const16 = _np.full((32, 32), 4000, dtype=_np.uint16)
+        buf_c16 = _io.BytesIO()
+        Image.fromarray(const16).save(buf_c16, format="PNG")
+        uri_c16, _, _, _, notes_c16 = pa._encode_preview_image_data_uri(buf_c16.getvalue(), ext_hint=".png")
+        self.assertTrue(uri_c16.startswith("data:image/jpeg;base64,"))
+        self.assertTrue(any("常数" in n for n in notes_c16))
+        dec_c16 = _np.asarray(Image.open(_io.BytesIO(_b64.b64decode(uri_c16.split(",", 1)[1]))).convert("L"))
+        self.assertTrue(110 <= int(dec_c16.mean()) <= 145, f"Expected mid-gray preview, got mean={dec_c16.mean()}")
+
+        # 4. Omission count when mirror_dir is None
+        tmp_rd = self.base / "omission_rd"
+        tmp_rd.mkdir()
+        g_items, _, g_notes = pa._collect_visual_gallery(
+            tmp_rd,
+            {"run_id": "om1", "readonly_mirror_dir": "", "files": [{"rel_path": "x.pdf", "ext": ".pdf"}]},
+            [{"id": "A-01", "location": "x.pdf 第1页"}],
+            [],
+        )
+        self.assertEqual(g_items, [])
+        self.assertTrue(any("1 张" in n for n in g_notes), f"Expected omitted count when mirror_dir missing: {g_notes}")
+
+        # 5. End-to-end closed-loop HTML rebuttal CSV -> preflight auto-discovery -> recheck_context.json -> re-export prefill!
+        pkg = self.base / "pr51_pkg"
+        pkg.mkdir()
+        pdf_fp = pkg / "Paper.pdf"
+        pdoc = fitz.open()
+        pg1 = pdoc.new_page(width=595, height=842)
+        pg1.insert_text((50, 70), "Core Study\nSample size n=12 across 2 groups.")
+        pdoc.save(pdf_fp)
+        pdoc.close()
+
+        pf1 = json.loads(self._run_tool("preflight", "--root", str(pkg), "--run-id", "pr51-r1", "--dpi", "100").stdout)
+        self.assertTrue(pf1["ok"])
+        f1 = self.base / "pr51_f1.json"
+        f1.write_text(json.dumps({
+            "run_id": "pr51-r1",
+            "manifest_fingerprint": pf1["manifest_fingerprint"],
+            "manifest_revision": 0,
+            "title": "PR51 Closed Loop Test",
+            "audit_completed": True,
+            "overall_conclusion": "1 issue to review.",
+            "findings": [{
+                "id": "A-01",
+                "severity": "高",
+                "verdict": "确认不一致",
+                "verification_status": "verified",
+                "category": "样本量",
+                "location": "Paper.pdf 第1页",
+                "original_value": "n=12",
+                "description": "Group sum mismatch",
+                "evidence": "5+6=11 != 12",
+                "suggestion": "Verify exact n",
+            }],
+            "coverage": [{"item": "Paper.pdf", "source_files": "Paper.pdf", "status": "已核查，发现明确错误或不一致", "note": "ok"}],
+            "passed_controls": ["PDF intact"],
+            "limitations": [],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        exp1 = json.loads(self._run_tool("export-report", "--findings", str(f1), "--manifest", pf1["manifest_path"], "--out-dir", pf1["out_dir"], "--clean").stdout)
+        self.assertTrue(exp1["ok"] and exp1["published"])
+        html1 = Path(exp1["html_path"]).read_text(encoding="utf-8")
+        # Verify exact CSP SHA-256 + DOM ID integrity after PR #51 UI additions
+        js1 = _re.search(r"<script>(.*?)</script>", html1, _re.S).group(1)
+        dig1 = _b64.b64encode(_hl.sha256(js1.encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"script-src 'sha256-{dig1}'", html1)
+        shell1 = html1.split('<script id="audit-report-data"')[0]
+        ids1 = set(_re.findall(r'\bid="([^"]+)"', shell1)) | {"audit-report-data"}
+        refs1 = set(_re.findall(r'getElementById\(\s*["\']([^"\']+)["\']\s*\)', js1))
+        self.assertEqual(refs1 - ids1, set(), f"Missing DOM IDs: {refs1 - ids1}")
+
+        data1 = json.loads(_re.search(r'<script id="audit-report-data" type="application/json">(.*?)</script>', html1, _re.S).group(1))
+        fkey1 = data1["findings"][0]["finding_key"]
+        self.assertTrue(fkey1)
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr51-r1", "--manifest", pf1["manifest_path"], "--lock-token", pf1["lock_token"]).returncode, 0)
+
+        # Drop an HTML-exported `核查回填反馈_pr51-r1.csv` into out_dir and run Round-2 preflight -> auto-discovered!
+        fb_csv = Path(pf1["out_dir"]) / "核查回填反馈_pr51-r1.csv"
+        fb_csv.write_text(
+            "\ufeff疑点编号,finding_key,run_id,原文具体位置,判定结论,作者处理,作者说明\r\n"
+            f'A-01,{fkey1},pr51-r1,"Paper.pdf 第1页",确认不一致,已修改,"\'=1+1 已核对原始记录并修正为 n=11"\r\n',
+            encoding="utf-8",
+        )
+        pf2 = json.loads(self._run_tool("preflight", "--root", str(pkg), "--run-id", "pr51-r2", "--dpi", "100").stdout)
+        self.assertTrue(pf2["ok"])
+        self.assertTrue(pf2["recheck_context_path"], "preflight must auto-discover HTML feedback CSV!")
+        rc2 = json.loads(Path(pf2["recheck_context_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(len(rc2["author_responses"]), 1)
+        self.assertEqual(rc2["author_responses"][0]["finding_key"], fkey1)
+        self.assertEqual(rc2["author_responses"][0]["author_status"], "已修改")
+        self.assertEqual(rc2["author_responses"][0]["author_note"], "=1+1 已核对原始记录并修正为 n=11")
+        # Export round-2 official report, then test stale round-1 CSV MUST NOT override newer round-2 XLSX!
+        f2 = self.base / "pr51_f2.json"
+        p2_obj = json.loads(f1.read_text(encoding="utf-8"))
+        p2_obj["run_id"] = "pr51-r2"
+        p2_obj["manifest_fingerprint"] = pf2["manifest_fingerprint"]
+        f2.write_text(json.dumps(p2_obj, ensure_ascii=False), encoding="utf-8")
+        exp2 = json.loads(self._run_tool("export-report", "--findings", str(f2), "--manifest", pf2["manifest_path"], "--out-dir", pf2["out_dir"], "--clean").stdout)
+        self.assertTrue(exp2["ok"] and exp2["published"])
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr51-r2", "--manifest", pf2["manifest_path"], "--lock-token", pf2["lock_token"]).returncode, 0)
+        # Update round-2 tracking CSV with conflicting status ("申诉-非错误") while stale round-1 HTML CSV still sits in out_dir!
+        import os as _os, time as _time
+        r2_csv = Path(exp2["csv_path"])
+        r2_txt = r2_csv.read_text(encoding="utf-8-sig")
+        r2_csv.write_text(
+            "\ufeff疑点编号,finding_key,run_id,原文具体位置,判定结论,作者处理,作者说明\r\n"
+            f'A-01,{fkey1},pr51-r2,"Paper.pdf 第1页",确认不一致,申诉-非错误,"round2 newer reply"\r\n',
+            encoding="utf-8",
+        )
+        now_t = _time.time() + 10
+        _os.utime(r2_csv, (now_t, now_t))
+        pf3 = json.loads(self._run_tool("preflight", "--root", str(pkg), "--run-id", "pr51-r3", "--dpi", "100").stdout)
+        self.assertTrue(pf3["ok"])
+        self.assertIn("已跳过历史批次反馈文件", pf3["recheck_warning"])
+        rc3 = json.loads(Path(pf3["recheck_context_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(rc3["author_responses"][0]["author_status"], "申诉-非错误")
+        self.assertEqual(self._run_tool("unlock", "--run-id", "pr51-r3", "--manifest", pf3["manifest_path"], "--lock-token", pf3["lock_token"]).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
