@@ -61,6 +61,18 @@ describe('advisor CLI & TUI integration', () => {
 
     const p3 = parseAdvisorArgs(['models'])
     expect(p3.action).toBe('models')
+
+    const p4 = parseAdvisorArgs(['model'])
+    expect(p4.action).toBe('models')
+    expect(p4.asJson).toBe(false)
+
+    const p5 = parseAdvisorArgs(['model', '--json'])
+    expect(p5.action).toBe('models')
+    expect(p5.asJson).toBe(true)
+
+    const p6 = parseAdvisorArgs(['model', 'compare', 'options'])
+    expect(p6.action).toBe('run')
+    expect(p6.prompt).toBe('model compare options')
   })
 
   it('calls /api/advisor/models and /api/advisor/status with SiSu auth', async () => {
@@ -154,16 +166,52 @@ describe('advisor CLI & TUI integration', () => {
     await expect(advisorCommand(['standard', 'hi'], http)).rejects.toThrow('灰度开放中')
   })
 
-  it('syncs advisor.rhai workflow into engine home while preserving user edits', () => {
+  it('syncs advisor.rhai workflow into engine home, upgrades unmodified managed files, and preserves user edits', () => {
     const eng = path.join(tmpDir, 'engine')
     const r1 = syncAdvisorAssets(tmpDir, eng)
     expect(r1.synced).toBe(true)
     const wf = path.join(eng, 'workflows', 'advisor.rhai')
     expect(fs.existsSync(wf)).toBe(true)
 
+    // Simulate an upgrade from an unmodified older release (manifest hash matches installed file)
+    const fakeAssets = path.join(tmpDir, 'upgraded-assets')
+    fs.mkdirSync(path.join(fakeAssets, 'workflows'), { recursive: true })
+    fs.writeFileSync(path.join(fakeAssets, 'workflows', 'advisor.rhai'), '// upgraded managed workflow\n', 'utf8')
+    const rUpgrade = syncAdvisorAssets(tmpDir, eng, fakeAssets)
+    expect(rUpgrade.synced).toBe(true)
+    expect(rUpgrade.preservedUserFile).toBeUndefined()
+    expect(fs.readFileSync(wf, 'utf8')).toBe('// upgraded managed workflow\n')
+
+    // User-customized file must NOT be overwritten
     fs.writeFileSync(wf, '// custom user workflow\n', 'utf8')
     const r2 = syncAdvisorAssets(tmpDir, eng)
     expect(r2.preservedUserFile).toBe(true)
     expect(fs.readFileSync(wf, 'utf8')).toBe('// custom user workflow\n')
+  })
+
+  it('keeps advisor.rhai compliant with grok-build Rhai host workflow contracts', () => {
+    const wfPath = path.resolve(__dirname, '..', 'assets', 'advisor', 'workflows', 'advisor.rhai')
+    const src = fs.readFileSync(wfPath, 'utf8')
+
+    // Must never call non-existent run_agent(...); host engine exposes 2-arg agent(prompt, opts)
+    expect(src).not.toMatch(/\brun_agent\s*\(/)
+    expect(src).toMatch(/\bagent\s*\(\s*consult_prompt\s*,\s*#\{/)
+    expect(src).toMatch(/capability_mode:\s*"execute"/)
+    expect(src).toMatch(/output_schema:\s*consult_schema/)
+
+    // Must guard `args == ()` before reading any property on `args`
+    const unitGuardIdx = src.indexOf('if args == ()')
+    const firstArgsPropIdx = src.search(/\bargs\.[a-zA-Z_]/)
+    expect(unitGuardIdx).toBeGreaterThan(-1)
+    expect(firstArgsPropIdx).toBeGreaterThan(unitGuardIdx)
+
+    // Rhai String::trim mutates in-place and returns (); never use `.trim()` as a value expression
+    expect(src).not.toMatch(/\.trim\(\)\s*[!=]=/)
+    expect(src).not.toMatch(/=\s*[^;\n]+\.trim\(\)/)
+    expect(src).toMatch(/\bfn\s+trimmed\s*\(/)
+
+    // Workflow exits must use `complete(#{ ... })` instead of bare top-level `return "..."`
+    expect(src).toMatch(/\bcomplete\s*\(\s*#\{/)
+    expect(src).not.toMatch(/^\s*return\s+"/m)
   })
 })
