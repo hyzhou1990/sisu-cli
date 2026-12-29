@@ -132,8 +132,13 @@ export function parseAdvisorArgs(argv: string[]): ParsedAdvisorArgs {
   if (first === 'help' || first === '-h' || first === '--help') {
     return { ...base, action: 'help' }
   }
-  if (first === 'models' || first === 'list-models') {
-    return { ...base, action: 'models', asJson: argv.includes('--json') }
+  if (
+    first === 'models' ||
+    first === 'list-models' ||
+    (first === 'model' &&
+      (argv.length === 1 || (argv.length === 2 && argv[1].toLowerCase() === '--json')))
+  ) {
+    return { ...base, action: 'models', asJson: argv.some((a) => a.toLowerCase() === '--json') }
   }
   if (first === 'status' || first === 'usage') {
     return { ...base, action: 'status', asJson: argv.includes('--json') }
