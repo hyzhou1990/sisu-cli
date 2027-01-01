@@ -5,7 +5,33 @@ import { advisorCommand, isAdvisorSlashPrompt, parseAdvisorArgs } from './adviso
 import { execCommand } from './commands'
 import { syncAdvisorAssets } from './runtime/advisorAssets'
 import { writeAuth } from './store'
-import type { HttpClient } from './http'
+import { errorDetail, type HttpClient } from './http'
+
+function rawHttp(raw: string | Error, status = 200) {
+  const calls: string[] = []
+  const http: HttpClient = async (url) => {
+    calls.push(url)
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => { throw new Error('expected text()') },
+      text: async () => {
+        if (raw instanceof Error) throw raw
+        return raw
+      },
+    }
+  }
+  return { calls, http }
+}
+
+const runUrl = 'https://sisu.example.com/api/advisor/run'
+const runSuffix = '. The run may already have used credits; it was not retried.'
+
+async function expectRunFailure(raw: string | Error, message: string, flags: string[] = [], status = 200) {
+  const { http, calls } = rawHttp(raw, status)
+  await expect(advisorCommand([...flags, 'check this'], http)).rejects.toThrow(new Error(message))
+  expect(calls).toEqual([runUrl])
+}
 
 function makeFakeHttp(handler: (url: string, init?: RequestInit) => { status: number; body: unknown }): HttpClient {
   return (async (url: string, init?: RequestInit) => {
@@ -213,5 +239,192 @@ describe('advisor CLI & TUI integration', () => {
     // Workflow exits must use `complete(#{ ... })` instead of bare top-level `return "..."`
     expect(src).toMatch(/\bcomplete\s*\(\s*#\{/)
     expect(src).not.toMatch(/^\s*return\s+"/m)
+  })
+
+  it('rejects whitespace-only keepalives without retrying', async () => {
+    await expectRunFailure(' \n\t ', 'advisor returned an empty response body (HTTP 200)' + runSuffix)
+  })
+
+  it('reports the full raw length of truncated JSON after keepalives', async () => {
+    const raw = '  \n{"answer":'
+    await expectRunFailure(raw, `advisor returned invalid or truncated JSON (HTTP 200, ${raw.length} chars)${runSuffix}`)
+  })
+
+  it('includes the cause when reading the response is interrupted', async () => {
+    await expectRunFailure(new Error('socket closed'), 'advisor response interrupted (HTTP 200): socket closed' + runSuffix)
+  })
+
+  it.each(['null', '[]', '"x"'])('rejects non-object JSON: %s', async (raw) => {
+    await expectRunFailure(raw, 'advisor returned an unexpected JSON value (HTTP 200)' + runSuffix)
+  })
+
+  it('accepts valid JSON after whitespace and preserves raw answer formatting in JSON mode', async () => {
+    const body = { ok: true, answer: '  result  ' }
+    const { http } = rawHttp(' \n ' + JSON.stringify(body))
+    await expect(advisorCommand(['--json', 'check'], http)).resolves.toBe(JSON.stringify(body, null, 2))
+  })
+
+  it.each([false, true])('rejects ok:false before writing assets or returning an answer (json=%s)', async (json) => {
+    const outDir = path.join(tmpDir, 'failed')
+    const body = {
+      ok: false, error: 'UPSTREAM', detail: 'not available', answer: 'failure text',
+      assets: [{ filename: 'ignored', content_base64: 'YQ==' }],
+    }
+    const flags = [...(json ? ['--json'] : []), '--out-dir', outDir]
+    await expectRunFailure(JSON.stringify(body), 'advisor failed [UPSTREAM]: not available', flags)
+    expect(fs.existsSync(outDir)).toBe(false)
+    await expectRunFailure('{"ok":false,"error":" "}', 'advisor failed [UNKNOWN]: no error detail returned', flags)
+  })
+
+  it.each([false, true])('rejects missing, blank and non-string answers (json=%s)', async (json) => {
+    for (const body of [{}, { ok: true, answer: ' \n' }, { answer: 42, session_id: 'not-persisted' }]) {
+      await expectRunFailure(
+        JSON.stringify(body),
+        'advisor returned an empty answer (role=advisor, model=standard)' + runSuffix,
+        json ? ['--json'] : [],
+      )
+    }
+  })
+
+  it('saves assets on empty answers and reports the path and available metadata even in JSON mode', async () => {
+    const saved = path.join(tmpDir, 'result.txt')
+    const body = {
+      answer: '', duration_ms: 1200, credits_used: 0, session_id: 'abc',
+      assets: [{ filename: 'result.txt', content_base64: Buffer.from('result').toString('base64') }],
+    }
+    await expectRunFailure(
+      JSON.stringify(body),
+      `advisor returned an empty answer (role=collaborator, model=neon, duration=1.2s, credits=0, session=abc, saved=${saved})${runSuffix}`,
+      ['collaborator', 'neon', '--out-dir', tmpDir, '--json'],
+    )
+    expect(fs.readFileSync(saved, 'utf8')).toBe('result')
+  })
+
+  it('accepts older responses without ok', async () => {
+    const { http } = rawHttp('{"answer":" yes "}')
+    await expect(advisorCommand(['check'], http)).resolves.toBe('[advisor · role=advisor · model=standard]\n\nyes')
+  })
+
+  it('makes just one run request even if the server error body cannot be read', async () => {
+    await expectRunFailure(new Error('disconnected'), 'advisor failed (503)', [], 503)
+  })
+
+  it('uses the HTTP fallback for non-JSON gateway errors', async () => {
+    await expectRunFailure('<html>Bad gateway</html>', 'advisor failed (502)', [], 502)
+  })
+
+  it.each(['models', 'status'])('rejects malformed %s responses without a billing warning', async (action) => {
+    const { http, calls } = rawHttp(' {')
+    await expect(advisorCommand([action], http)).rejects.toThrow(
+      new Error(`advisor ${action} returned invalid or truncated JSON (HTTP 200, 2 chars)`),
+    )
+    expect(calls).toEqual([`https://sisu.example.com/api/advisor/${action}`])
+  })
+
+  it('still displays down for a negative gateway status', async () => {
+    await expect(advisorCommand(['status'], rawHttp('{"ok":false}').http)).resolves.toContain('down')
+  })
+
+  it('skips blank errors and combines FastAPI 422 validation messages', async () => {
+    expect(errorDetail({ detail: ' ', error: 'code', message: 'later' }, 'fallback')).toBe('code')
+    expect(errorDetail({ detail: { message: ' ' }, error: '\t', message: ' ' }, 'fallback')).toBe('fallback')
+    const detail = [{ msg: 'missing field' }, { msg: ' ' }, null, {}, { msg: 'bad value' }]
+    expect(errorDetail({ detail, error: 'later' }, 'fallback')).toBe('missing field; bad value')
+    await expectRunFailure(JSON.stringify({ detail }), 'missing field; bad value', [], 422)
+  })
+
+  it('resolves ~/ and @~/ attachments using the home directory', async () => {
+    const home = jest.spyOn(os, 'homedir').mockReturnValue(tmpDir)
+    try {
+      fs.writeFileSync(path.join(tmpDir, 'sample.txt'), 'a')
+      const http = makeFakeHttp((_url, init) => {
+        const sample = { filename: 'sample.txt', content_base64: 'YQ==' }
+        expect(JSON.parse(String(init?.body)).attachments).toEqual([sample, sample])
+        return { status: 200, body: { answer: 'ok' } }
+      })
+      await advisorCommand(['-f', '~/sample.txt', '-f', '@~/sample.txt', 'read'], http)
+    } finally {
+      home.mockRestore()
+    }
+  })
+
+  it('compacts only large notebooks in memory before applying the upload limit', async () => {
+    const large = path.join(tmpDir, 'large.ipynb')
+    const small = path.join(tmpDir, 'small.ipynb')
+    const sources = [['x = 1\n', 'print(x)'], '# Notes']
+    const original = JSON.stringify({
+      metadata: { widgets: { state: 1 }, other: true },
+      cells: [
+        { source: sources[0], outputs: [
+          { output_type: 'stream', text: ['abc', 'd'.repeat(5000)] },
+          { output_type: 'display_data', data: { 'image/png': 'a'.repeat(10 * 1024 * 1024), 'text/plain': ['x'.repeat(5000)] } },
+          { output_type: 'error', traceback: ['trace'], ename: 'Error' },
+        ] },
+        { source: sources[1] },
+      ],
+    })
+    const tiny = '{ "cells": [], "metadata": {"widgets":{}} }\n'
+    fs.writeFileSync(large, original)
+    fs.writeFileSync(small, tiny)
+    const http = makeFakeHttp((_url, init) => {
+      const [big, little] = JSON.parse(String(init?.body)).attachments
+      const notebook = JSON.parse(Buffer.from(big.content_base64, 'base64').toString())
+      expect(notebook.metadata).toEqual({ other: true })
+      expect(notebook.cells.map((cell: { source: unknown }) => cell.source)).toEqual(sources)
+      const outputs = notebook.cells[0].outputs
+      expect(outputs[0].text).toBe('abc' + 'd'.repeat(3997))
+      expect(outputs[1].data).toEqual({ 'text/plain': 'x'.repeat(4000) })
+      expect(outputs[2]).not.toHaveProperty('traceback')
+      expect(little.content_base64).toBe(Buffer.from(tiny).toString('base64'))
+      return { status: 200, body: { answer: 'ok' } }
+    })
+    const text = await advisorCommand(['-f', large, '-f', small, 'read'], http)
+    expect(text).toContain('(compacted=large.ipynb)')
+    expect(fs.readFileSync(large, 'utf8')).toBe(original)
+  })
+
+  it('preserves unparseable notebook bytes and enforces the raw and final size limits', async () => {
+    const file = path.join(tmpDir, 'invalid.ipynb')
+    const bytes = Buffer.alloc(256 * 1024 + 1, 0xff)
+    fs.writeFileSync(file, bytes)
+    const args = ['-f', file, 'read']
+    const http = makeFakeHttp((_url, init) => {
+      expect(JSON.parse(String(init?.body)).attachments[0].content_base64).toBe(bytes.toString('base64'))
+      return { status: 200, body: { answer: 'ok' } }
+    })
+    await expect(advisorCommand(args, http)).resolves.not.toContain('compacted=')
+    const unused = rawHttp('{}')
+    fs.truncateSync(file, 10 * 1024 * 1024 + 1)
+    await expect(advisorCommand(args, unused.http)).rejects.toThrow('10 MiB')
+    fs.truncateSync(file, 100 * 1024 * 1024 + 1)
+    await expect(advisorCommand(args, unused.http)).rejects.toThrow('100 MiB')
+    expect(unused.calls).toEqual([])
+  })
+
+  it('normalizes only known explicit model aliases', () => {
+    expect(parseAdvisorArgs(['--model', 'gemini 4Neon', 'ask']).model).toBe('gemini-neon')
+    expect(parseAdvisorArgs(['-m', 'GPT_6.3 Astra-Fast', 'ask']).model).toBe('gpt-6.3-astra-fast')
+    expect(parseAdvisorArgs(['model=Gemini 4Neon', 'ask']).model).toBe('gemini-neon')
+    expect(parseAdvisorArgs(['-m', 'neon', 'ask']).model).toBe('neon')
+    expect(parseAdvisorArgs(['model=Custom_v1.0-Model', 'ask']).model).toBe('Custom_v1.0-Model')
+  })
+
+  it('propagates a blank 200 through exec /advisor without retrying', async () => {
+    const { http, calls } = rawHttp('   ')
+    await expect(execCommand('/advisor check', {}, http)).rejects.toThrow('empty response body')
+    expect(calls).toEqual([runUrl])
+  })
+
+  it('requires a real answer in Rhai and instructs the agent to attach files, select models and never retry', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, '../assets/advisor/workflows/advisor.rhai'), 'utf8')
+    expect(src).toContain('fn answer_body(s)')
+    expect(src).toContain('text.starts_with("[advisor ·")')
+    expect(src).toContain('answer_body(out) != ""')
+    expect(src).toContain('type_of(out.ok) == "bool" && out.ok == true && answer_body(out.answer) != ""')
+    expect(src).toContain('/advisor failed:')
+    expect(src).toMatch(/every .*@path.*--file/i)
+    expect(src).toMatch(/--model.*gemini 4Neon.*gemini-neon/)
+    expect(src).toMatch(/never retry.*bill twice/i)
+    expect(src).not.toContain('json_encode(out)')
   })
 })

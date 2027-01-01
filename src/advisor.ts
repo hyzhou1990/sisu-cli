@@ -1,6 +1,7 @@
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
-import { authHeaders, defaultHttp, errorDetail, HttpClient } from './http'
+import { authHeaders, defaultHttp, errorDetail, HttpClient, HttpResponse } from './http'
 import { requireAuth } from './store'
 
 export type AdvisorRole = 'advisor' | 'reviewer' | 'executor' | 'collaborator'
@@ -61,6 +62,21 @@ const KNOWN_MODELS = new Set([
 ])
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+const MAX_RAW_NOTEBOOK_BYTES = 100 * 1024 * 1024
+const COMPACT_NOTEBOOK_BYTES = 256 * 1024
+const RUN_SUFFIX = '. The run may already have used credits; it was not retried.'
+
+function modelKey(name: string): string {
+  return name.toLowerCase().replace(/[\s._-]/g, '')
+}
+
+const MODEL_ALIASES = new Map(Array.from(KNOWN_MODELS, (name) => [modelKey(name), name]))
+MODEL_ALIASES.set('gemini4neon', 'gemini-neon')
+
+function resolveModel(name: string): string {
+  if (KNOWN_MODELS.has(name)) return name
+  return MODEL_ALIASES.get(modelKey(name)) ?? name
+}
 
 export interface ParsedAdvisorArgs {
   action: 'help' | 'models' | 'status' | 'run'
@@ -175,7 +191,7 @@ export function parseAdvisorArgs(argv: string[]): ParsedAdvisorArgs {
         continue
       }
       if ((low === '--model' || low === '-m') && i + 1 < argv.length) {
-        base.model = argv[i + 1]
+        base.model = resolveModel(argv[i + 1])
         i += 1
         continue
       }
@@ -221,7 +237,7 @@ export function parseAdvisorArgs(argv: string[]): ParsedAdvisorArgs {
           continue
         }
         if (k === 'model' && v) {
-          base.model = v
+          base.model = resolveModel(v)
           continue
         }
         if (k === 'effort' && v) {
@@ -264,9 +280,45 @@ export function parseAdvisorArgs(argv: string[]): ParsedAdvisorArgs {
   return base
 }
 
-function loadAttachments(filePaths: string[]): Array<{ filename: string; content_base64: string }> {
-  return filePaths.map((fp) => {
-    const resolved = path.resolve(fp)
+function resolveAttachment(fp: string): string {
+  if (fp === '~' || fp.startsWith('~/')) return path.join(os.homedir(), fp.slice(2))
+  return path.resolve(fp)
+}
+
+function notebookText(value: unknown): string {
+  const text = Array.isArray(value) ? value.join('') : value
+  return typeof text === 'string' ? text.slice(0, 4000) : ''
+}
+
+function compactNotebook(raw: Buffer): Buffer {
+  let notebook
+  try {
+    notebook = JSON.parse(raw.toString('utf8'))
+  } catch {
+    return raw
+  }
+  if (!Array.isArray(notebook?.cells)) return raw
+  delete notebook.metadata?.widgets
+  for (const cell of notebook.cells) {
+    if (!Array.isArray(cell?.outputs)) continue
+    for (const output of cell.outputs) {
+      if (!output || typeof output !== 'object') continue
+      if (output.output_type === 'stream') output.text = notebookText(output.text)
+      if (output.data) {
+        const plain = output.data['text/plain']
+        output.data = plain == null ? {} : { 'text/plain': notebookText(plain) }
+      }
+      delete output.traceback
+    }
+  }
+  return Buffer.from(JSON.stringify(notebook))
+}
+
+function loadAttachments(filePaths: string[]) {
+  const compacted: string[] = []
+  const attachments = filePaths.map((fp) => {
+    let resolved = resolveAttachment(fp)
+    if (!fs.existsSync(resolved) && fp.startsWith('@')) resolved = resolveAttachment(fp.slice(1))
     if (!fs.existsSync(resolved)) {
       throw new Error(`attachment not found: ${fp}`)
     }
@@ -274,15 +326,26 @@ function loadAttachments(filePaths: string[]): Array<{ filename: string; content
     if (!stat.isFile()) {
       throw new Error(`attachment is not a file: ${fp}`)
     }
-    if (stat.size > MAX_ATTACHMENT_BYTES) {
+    const filename = path.basename(resolved)
+    const notebook = filename.toLowerCase().endsWith('.ipynb')
+    if (notebook && stat.size > MAX_RAW_NOTEBOOK_BYTES) {
+      throw new Error(`notebook exceeds 100 MiB limit: ${fp}`)
+    }
+    if (!notebook && stat.size > MAX_ATTACHMENT_BYTES) {
       throw new Error(`attachment exceeds 10 MiB limit: ${fp}`)
     }
-    const buf = fs.readFileSync(resolved)
+    const raw = fs.readFileSync(resolved)
+    const buf = notebook && raw.length > COMPACT_NOTEBOOK_BYTES ? compactNotebook(raw) : raw
+    if (buf.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`attachment exceeds 10 MiB limit: ${fp}`)
+    }
+    if (buf !== raw) compacted.push(filename)
     return {
-      filename: path.basename(resolved),
+      filename,
       content_base64: buf.toString('base64'),
     }
   })
+  return { attachments, compacted }
 }
 
 function writeReturnedAssets(
@@ -303,6 +366,37 @@ function writeReturnedAssets(
   return saved
 }
 
+async function readErrorBody(res: HttpResponse): Promise<unknown> {
+  try {
+    return JSON.parse(await res.text())
+  } catch {
+    return {}
+  }
+}
+
+async function readJsonObject(res: HttpResponse, label: string, suffix = ''): Promise<Record<string, any>> {
+  let raw: string
+  try {
+    raw = await res.text()
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : String(error)
+    throw new Error(`${label} response interrupted (HTTP ${res.status}): ${cause}${suffix}`)
+  }
+  if (!raw.trim()) {
+    throw new Error(`${label} returned an empty response body (HTTP ${res.status})${suffix}`)
+  }
+  let body
+  try {
+    body = JSON.parse(raw)
+  } catch {
+    throw new Error(`${label} returned invalid or truncated JSON (HTTP ${res.status}, ${raw.length} chars)${suffix}`)
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error(`${label} returned an unexpected JSON value (HTTP ${res.status})${suffix}`)
+  }
+  return body
+}
+
 export async function advisorCommand(
   argv: string[],
   http: HttpClient = defaultHttp,
@@ -319,10 +413,10 @@ export async function advisorCommand(
     const res = await http(`${baseUrl}/api/advisor/models`, {
       headers: authHeaders(auth.token),
     })
-    const body = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(errorDetail(body, `advisor models failed (${res.status})`))
+      throw new Error(errorDetail(await readErrorBody(res), `advisor models failed (${res.status})`))
     }
+    const body = await readJsonObject(res, 'advisor models')
     if (parsed.asJson) return JSON.stringify(body, null, 2)
     const lines: string[] = ['Modes:']
     for (const m of body.modes || []) {
@@ -341,10 +435,10 @@ export async function advisorCommand(
     const res = await http(`${baseUrl}/api/advisor/status`, {
       headers: authHeaders(auth.token),
     })
-    const body = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(errorDetail(body, `advisor status failed (${res.status})`))
+      throw new Error(errorDetail(await readErrorBody(res), `advisor status failed (${res.status})`))
     }
+    const body = await readJsonObject(res, 'advisor status')
     if (parsed.asJson) return JSON.stringify(body, null, 2)
     const comp = body.account?.capabilities?.computer || {}
     const plan = body.account?.capabilities?.plan || {}
@@ -359,7 +453,7 @@ export async function advisorCommand(
     ].join('\n')
   }
 
-  const attachments = loadAttachments(parsed.files)
+  const { attachments, compacted } = loadAttachments(parsed.files)
   const payload: Record<string, unknown> = {
     prompt: parsed.prompt,
     role: parsed.role,
@@ -378,23 +472,40 @@ export async function advisorCommand(
     headers: { ...authHeaders(auth.token), 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   })
-  const body = await res.json().catch(() => ({}))
   if (!res.ok) {
-    throw new Error(errorDetail(body, `advisor failed (${res.status})`))
+    throw new Error(errorDetail(await readErrorBody(res), `advisor failed (${res.status})`))
   }
-  if (parsed.asJson) {
-    return JSON.stringify(body, null, 2)
+  const body = await readJsonObject(res, 'advisor', RUN_SUFFIX)
+  if (body.ok === false) {
+    const code = typeof body.error === 'string' && body.error.trim() ? body.error : 'UNKNOWN'
+    throw new Error(`advisor failed [${code}]: ${errorDetail(body, 'no error detail returned')}`)
   }
 
-  const savedAssets = writeReturnedAssets(parsed.outDir, Array.isArray(body.assets) ? body.assets : [])
-  const header = `[advisor · role=${body.role || parsed.role} · model=${body.model || parsed.model || 'standard'}]`
+  const answer = typeof body.answer === 'string' ? body.answer.trim() : ''
+  const role = body.role || parsed.role
+  const model = body.model || parsed.model || 'standard'
+  const assets = Array.isArray(body.assets) ? body.assets : []
+  if (!answer) {
+    const saved = writeReturnedAssets(parsed.outDir, assets)
+    const fields = [`role=${role}`, `model=${model}`]
+    if (typeof body.duration_ms === 'number') fields.push(`duration=${(body.duration_ms / 1000).toFixed(1)}s`)
+    if (body.credits_used != null) fields.push(`credits=${body.credits_used}`)
+    if (body.session_id && parsed.persistSession) fields.push(`session=${body.session_id}`)
+    if (saved.length) fields.push(`saved=${saved.join(', ')}`)
+    throw new Error(`advisor returned an empty answer (${fields.join(', ')})${RUN_SUFFIX}`)
+  }
+  if (parsed.asJson) return JSON.stringify(body, null, 2)
+
+  const savedAssets = writeReturnedAssets(parsed.outDir, assets)
+  const header = `[advisor · role=${role} · model=${model}]`
   const meta: string[] = []
   if (typeof body.duration_ms === 'number') meta.push(`${(body.duration_ms / 1000).toFixed(1)}s`)
   if (body.credits_used !== undefined && body.credits_used !== null) meta.push(`credits=${body.credits_used}`)
   if (body.session_id && parsed.persistSession) meta.push(`session=${body.session_id}`)
   if (savedAssets.length) meta.push(`saved=${savedAssets.join(', ')}`)
+  for (const filename of compacted) meta.push(`compacted=${filename}`)
 
-  const parts = [header, '', String(body.answer || '').trim()]
+  const parts = [header, '', answer]
   if (meta.length) {
     parts.push('', `(${meta.join(' · ')})`)
   }

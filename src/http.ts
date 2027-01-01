@@ -48,17 +48,23 @@ export async function defaultHttp(url: string, init?: RequestInit): Promise<Http
 }
 
 export function errorDetail(body: any, fallback: string): string {
-  if (typeof body?.detail === 'string') return body.detail
+  if (typeof body?.detail === 'string' && body.detail.trim()) return body.detail
+  if (Array.isArray(body?.detail)) {
+    const messages = body.detail
+      .map((entry: any) => typeof entry?.msg === 'string' ? entry.msg.trim() : '')
+      .filter(Boolean)
+    if (messages.length) return messages.join('; ')
+  }
   // FastAPI object detail (e.g. 402 quota_exhausted: { message, code }).
   if (body?.detail && typeof body.detail === 'object') {
     if (typeof body.detail.message === 'string' && body.detail.message.trim()) {
       return body.detail.message
     }
   }
-  if (typeof body?.error === 'string') return body.error
+  if (typeof body?.error === 'string' && body.error.trim()) return body.error
   if (body?.error && typeof body.error === 'object' && typeof body.error.message === 'string' && body.error.message.trim()) {
     return body.error.message
   }
-  if (typeof body?.message === 'string') return body.message
+  if (typeof body?.message === 'string' && body.message.trim()) return body.message
   return fallback
 }
