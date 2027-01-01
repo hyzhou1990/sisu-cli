@@ -17,6 +17,15 @@ fn trimmed(s) {
     }
 }
 
+fn answer_body(s) {
+    let text = trimmed(s);
+    if text.starts_with("[advisor ·") {
+        let nl = text.index_of("\n");
+        text = if nl < 0 { "" } else { trimmed(text.sub_string(nl + 1)) };
+    }
+    text
+}
+
 fn extract_agent_error(res) {
     if res == () { return "子代理未返回任何响应"; }
     let raw = "";
@@ -92,13 +101,16 @@ let consult_schema = #{
 
 let consult_prompt = "You are executing the `/advisor` slash workflow inside SiSu CLI.\n"
     + "Run the local `sisu advisor` command via your shell tool to invoke the central Perplexity CLI gateway through SiSu's authenticated API (which enforces the user's `advisor_cli` feature permission).\n"
-    + "Do NOT call `todo_write` or exploratory commands; execute `sisu advisor` directly in one shell call.\n\n"
+    + "Do not call `todo_write` or exploratory commands. Safely shell-quote all user arguments.\n\n"
     + "User's raw `/advisor` arguments (JSON string):\n"
     + "<user-advisor-args-json>\n" + json_encode(raw_input) + "\n</user-advisor-args-json>\n\n"
     + "Instructions:\n"
-    + "1. Parse `<user-advisor-args-json>` and run `sisu advisor ...` with safely shell-quoted arguments (if the user asked to review local files, pass `--file <path>` for relevant files).\n"
-    + "2. Do NOT fabricate or simulate the external model's response if `sisu advisor` returns 403 (`FEATURE_NOT_AVAILABLE`), 402 (`out_of_credits`), 503 (`PERPLEXITY_GATEWAY_TOKEN` missing), or any non-zero exit — set `ok: false` and return the exact verbatim error in `error`.\n"
-    + "3. On success (`ok: true`), put the external model's response (clearly labeled with role and model) into `answer`, and optional concise synthesis / next actionable steps into `synthesis`.";
+    + "1. Attach every `@path` with `--file`, even without a review request. Stop at the real filename: `3_Generate.ipynb的做法` becomes `3_Generate.ipynb`. Use \"$HOME/...\" rather than a quoted `~`.\n"
+    + "2. Pass any model named in natural language with `--model`: `gemini 4Neon` means `gemini-neon`. If unclear, you may call `sisu advisor models` once first. Never silently use the default.\n"
+    + "3. Keep the user's request verbatim in the prompt.\n"
+    + "4. Run `sisu advisor` once and wait for it to finish. Never retry: retries can bill twice.\n"
+    + "5. A non-zero exit, or exit 0 with an empty response or only a header or footer, means `ok: false`. Put the exact output in `error` and leave `answer` empty. Never fabricate a response.\n"
+    + "6. On success set `ok: true` and copy the full answer into `answer` without summarizing it. Put commentary only in `synthesis`.";
 
 let res = agent(
     consult_prompt,
@@ -112,61 +124,49 @@ let res = agent(
 
 phase("Synthesize");
 
-if res == () || res.success != true || res.output == () {
+let failure_prefix = "/advisor failed: ";
+if res == () || res.success != true {
     complete(#{
         status: "failed",
-        report: "⚠️ `/advisor` 执行失败：" + extract_agent_error(res) + "\n\n可直接运行 `sisu advisor status` 检查中央 `.116` Perplexity 网关状态。",
+        report: failure_prefix + extract_agent_error(res) + "\n\n可直接运行 `sisu advisor status` 检查中央 `.116` Perplexity 网关状态。",
     });
 }
 
 let out = res.output;
+let empty_answer = "外部模型未返回正文（仅有标头或空响应），本次未生成可用结果。";
 if type_of(out) == "string" {
-    let text = trimmed(out);
-    if text != "" {
+    if answer_body(out) != "" {
         complete(#{
             status: "completed",
-            report: text,
+            report: trimmed(out),
         });
     }
-    complete(#{
-        status: "failed",
-        report: "⚠️ `/advisor` 子代理返回了空内容，请直接运行 `sisu advisor status` 检查网关状态。",
-    });
 }
 
 if type_of(out) == "map" {
-    let out_err = if out.error != () { trimmed(out.error) } else { "" };
-    let out_ans = if out.answer != () { trimmed(out.answer) } else { "" };
-    let out_syn = if out.synthesis != () { trimmed(out.synthesis) } else { "" };
-    let out_role = if out.role != () { trimmed(out.role) } else { "" };
-    let out_model = if out.model != () { trimmed(out.model) } else { "" };
-
-    if (type_of(out.ok) == "bool" && out.ok == false) || (out_ans == "" && out_err != "") {
-        let detail = if out_err != "" { out_err } else if out_ans != "" { out_ans } else { "未知错误" };
+    if type_of(out.ok) == "bool" && out.ok == true && answer_body(out.answer) != "" {
+        let report = trimmed(out.answer);
+        let synthesis = trimmed(out.synthesis);
+        if synthesis != "" {
+            report += "\n\n---\n\n" + synthesis;
+        }
         complete(#{
-            status: "failed",
-            role: out_role,
-            model: out_model,
-            report: "⚠️ `/advisor` 调用失败：" + detail,
+            status: "completed",
+            role: trimmed(out.role),
+            model: trimmed(out.model),
+            report: report,
         });
     }
-
-    let report = out_ans;
-    if out_syn != "" {
-        report = if report != "" { report + "\n\n---\n\n" + out_syn } else { out_syn };
-    }
-    if report == "" {
-        report = json_encode(out);
-    }
+    let detail = if trimmed(out.error) != "" { out.error } else { empty_answer };
     complete(#{
-        status: "completed",
-        role: out_role,
-        model: out_model,
-        report: report,
+        status: "failed",
+        role: trimmed(out.role),
+        model: trimmed(out.model),
+        report: failure_prefix + detail,
     });
 }
 
 complete(#{
-    status: "completed",
-    report: json_encode(out),
+    status: "failed",
+    report: failure_prefix + empty_answer,
 });
